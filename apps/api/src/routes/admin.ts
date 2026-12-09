@@ -1,0 +1,1066 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { z } from "zod";
+import type { AuditCategory, AuditRepo } from "../audit.js";
+import { resolvePrincipal, resolveRequestPrincipal } from "../auth.js";
+import type { ChannelRepo } from "../channels.js";
+import { APP_INSIGHTS_RESOURCE_ID, type FunctionAppRepo } from "../functionApps.js";
+import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction } from "../config.js";
+import type { ConnectionInput, ConnectionRepo } from "../connections.js";
+import { HttpError } from "../errors.js";
+import { ERROR_CODE_TOKEN_RE } from "../httpCodes.js";
+import type { MaintenanceRepo } from "../maintenances.js";
+import { LogAnalyticsService, type HistoryInfo } from "../services/logs.service.js";
+import { assertAllowedChannelUrl, type TeamsNotifier } from "../notify.js";
+import { evaluateRule } from "../ruleEngine.js";
+import { FAMILY_METRICS, type RuleMetric, type WatchRuleRepo } from "../rules.js";
+import type { MetricsRegistry } from "../services/registry.js";
+import type { SsoSettingsRepo } from "../ssoSettings.js";
+import type { ThresholdRepo } from "../thresholds.js";
+import { canAccessConnection, hasPermission, ROLE_PERMISSIONS, type Permission, type UserRepo } from "../users.js";
+
+const GUID = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "GUID attendu");
+
+const inputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(60),
+    kind: z.enum(["mock", "loganalytics"]),
+    enabled: z.boolean().default(true),
+    workspaceId: GUID.optional(),
+    activityWorkspaceId: GUID.optional(), // si le journal d'activité arrive dans un autre workspace
+    auth: z.enum(["host", "service_principal"]).default("host"),
+    tenantId: GUID.optional(),
+    clientId: GUID.optional(),
+    clientSecret: z.string().min(1).max(512).optional(),
+  })
+  .superRefine((v, ctx) => {
+    if (v.kind !== "loganalytics") return;
+    if (!v.workspaceId) ctx.addIssue({ code: "custom", path: ["workspaceId"], message: "Workspace ID requis" });
+    if (v.auth === "service_principal") {
+      if (!v.tenantId) ctx.addIssue({ code: "custom", path: ["tenantId"], message: "Tenant ID requis" });
+      if (!v.clientId) ctx.addIssue({ code: "custom", path: ["clientId"], message: "Client ID requis" });
+    }
+  });
+
+// Une connexion de démo n'a ni workspace ni identifiants: on ne garde que le nom et l'état.
+function normalize(v: z.infer<typeof inputSchema>): ConnectionInput {
+  if (v.kind === "mock") return { name: v.name, kind: "mock", auth: "host", enabled: v.enabled };
+  if (v.auth === "host") return { name: v.name, kind: v.kind, auth: "host", workspaceId: v.workspaceId, activityWorkspaceId: v.activityWorkspaceId, enabled: v.enabled };
+  return v;
+}
+
+const sha = (s: string) => createHash("sha256").update(s).digest();
+
+function checkPermission(
+  req: FastifyRequest,
+  users: UserRepo | undefined,
+  ssoSettings: SsoSettingsRepo | undefined,
+  perm: Permission,
+) {
+  const rt = ssoSettings?.getRuntime();
+  const adminGroup = rt?.adminGroup ?? config.ENTRA_ADMIN_GROUP;
+  const authReq = rt?.authRequired ?? config.AUTH_REQUIRED;
+
+  const principal = users ? resolveRequestPrincipal(req, users, adminGroup ?? undefined) : null;
+  if (principal) {
+    if (!hasPermission(principal.role, perm)) {
+      throw new HttpError(403, `Droits insuffisants (${principal.displayName}, rôle ${principal.role})`);
+    }
+    return principal;
+  }
+
+  if (!users) {
+    const sso = resolvePrincipal(req, adminGroup ?? undefined);
+    if (sso) {
+      if (sso.role === "admin" && hasPermission("admin", perm)) return null;
+      throw new HttpError(403, `Accès réservé aux administrateurs (${sso.user ?? "lecteur"})`);
+    }
+  }
+
+  const given = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
+  if (config.ADMIN_TOKEN && timingSafeEqual(sha(given), sha(config.ADMIN_TOKEN))) {
+    return null;
+  }
+
+  if (authReq) {
+    throw new HttpError(401, "Authentification requise");
+  }
+  if (!config.ADMIN_TOKEN) {
+    // Sans jeton ni SSO, l'administration n'est ouverte qu'en développement local.
+    if (isProduction) throw new HttpError(503, "Administration désactivée: définir ADMIN_TOKEN ou activer Entra ID");
+    return null;
+  }
+  throw new HttpError(401, "Jeton d'administration invalide");
+}
+
+function logAction(
+  req: FastifyRequest,
+  opts: {
+    audit?: AuditRepo;
+    users?: UserRepo;
+    ssoSettings?: SsoSettingsRepo;
+    category: AuditCategory;
+    action: string;
+    targetType?: string | null;
+    targetId?: string | null;
+    targetName?: string | null;
+    summary: string;
+    status?: "ok" | "error";
+    meta?: Record<string, unknown> | null;
+  },
+) {
+  if (!opts.audit) return;
+  const adminGroup = opts.ssoSettings?.getRuntime().adminGroup ?? config.ENTRA_ADMIN_GROUP;
+  let principal = null;
+  if (opts.users) {
+    try {
+      principal = resolveRequestPrincipal(req, opts.users, adminGroup ?? undefined);
+    } catch {
+      principal = null;
+    }
+  }
+  const hasBearer = Boolean(req.headers.authorization?.startsWith("Bearer "));
+  opts.audit.record({
+    actorEmail: principal?.email ?? null,
+    actorName: principal?.displayName ?? (hasBearer ? "Jeton Admin" : "Dev local"),
+    actorRole: principal?.role ?? "admin",
+    authMode: principal?.authMode ?? (hasBearer ? "token" : "open"),
+    ip: req.ip ?? null,
+    category: opts.category,
+    action: opts.action,
+    targetType: opts.targetType ?? null,
+    targetId: opts.targetId ?? null,
+    targetName: opts.targetName ?? null,
+    summary: opts.summary,
+    status: opts.status ?? "ok",
+    meta: opts.meta ?? null,
+  });
+}
+
+const channelSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+  kind: z.enum(["teams", "slack", "webhook"]).default("teams"),
+  url: z.string().trim().max(2048).optional(), // absent à la modification = on garde l'ancienne
+  minSeverity: z.enum(["degraded", "down"]).default("degraded"),
+  enabled: z.boolean().default(true),
+  notifyChanges: z.boolean().default(false),
+  apiFilter: z.array(z.string().regex(/^[\w.\-]{1,128}$/)).max(50).default([]).transform((a) => [...new Set(a)]),
+});
+
+const maintenanceSchema = z
+  .object({
+    apiId: z.string().trim().regex(/^[\w.\-]{1,128}$/).nullable().optional().or(z.literal("")),
+    reason: z.string().trim().min(1).max(160),
+    startsAt: z.string().datetime(),
+    endsAt: z.string().datetime(),
+  })
+  .refine((v) => Date.parse(v.endsAt) > Date.parse(v.startsAt), {
+    message: "La date de fin doit être postérieure au début",
+    path: ["endsAt"],
+  });
+
+const functionAppSchema = z.object({
+  name: z.string().trim().regex(/^[\w.-]{1,60}$/, "Nom de Function App invalide"),
+  resourceId: z.string().trim().regex(APP_INSIGHTS_RESOURCE_ID, "Identifiant de ressource Application Insights attendu"),
+  apiIds: z.array(z.string().regex(/^[\w.\-]{1,128}$/)).max(50).default([]).transform((a) => [...new Set(a)]),
+});
+
+const thresholdsSchema = z
+  .object({
+    downErrorRate: z.number().min(0.001).max(1),
+    degradedErrorRate: z.number().min(0.0001).max(1),
+    degradedP95Ms: z.number().int().min(50).max(60_000),
+    trafficDropRatio: z.number().min(0.01).max(0.99),
+    sloTarget: z.number().min(0.8).max(0.99999),
+    errorCodes: z.array(z.string().regex(ERROR_CODE_TOKEN_RE, "Code HTTP invalide")).max(20).optional().default(["5xx"]),
+    ignoredCodes: z.array(z.number().int().min(100).max(599)).max(30).optional().default([]),
+  })
+  .refine((v) => v.degradedErrorRate < v.downErrorRate, {
+    message: "Le seuil dégradé doit être inférieur au seuil de panne",
+    path: ["degradedErrorRate"],
+  });
+
+const ruleSchema = z
+  .object({
+    name: z.string().trim().min(1).max(80),
+    family: z.enum(["apim", "backend", "activity"]),
+    metric: z.enum([
+      "status_code",
+      "operation_errors",
+      "operation_latency",
+      "exception_type",
+      "dependency_failures",
+      "dependency_latency",
+      "host_restarts",
+      "change_kind",
+      "failed_change",
+      "azure_operation",
+    ]),
+    target: z.string().trim().max(120).nullable().optional(),
+    apiId: z.string().trim().regex(/^[\w.\-]{1,128}$/).nullable().optional().or(z.literal("")),
+    threshold: z.number().min(0).max(1_000_000),
+    windowRange: z.enum(["1h", "6h", "24h", "7d"]).default("1h"),
+    severity: z.enum(["info", "degraded", "down"]).default("degraded"),
+    notifyTeams: z.boolean().default(true),
+    enabled: z.boolean().default(true),
+  })
+  .refine((v) => (FAMILY_METRICS[v.family] as readonly RuleMetric[]).includes(v.metric), {
+    message: "Métrique incompatible avec la famille choisie",
+    path: ["metric"],
+  });
+
+export async function adminRoutes(
+  app: FastifyInstance,
+  opts: {
+    repo: ConnectionRepo;
+    registry: MetricsRegistry;
+    channels: ChannelRepo;
+    teams: TeamsNotifier;
+    functionApps: FunctionAppRepo;
+    thresholds: ThresholdRepo;
+    rules: WatchRuleRepo;
+    maintenances: MaintenanceRepo;
+    users?: UserRepo;
+    ssoSettings?: SsoSettingsRepo;
+    audit?: AuditRepo;
+  },
+) {
+  const { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, users, ssoSettings, audit } = opts;
+  const idOf = (req: FastifyRequest) => z.object({ id: z.string().max(64) }).parse(req.params).id;
+
+  // Permet à l'interface de savoir comment l'accès est protégé (SSO Microsoft/Entra, démo, jeton, ou ouvert en dev).
+  app.get("/api/admin/status", async (req) => {
+    const rt = ssoSettings?.getRuntime();
+    const adminGroup = rt?.adminGroup ?? config.ENTRA_ADMIN_GROUP;
+    const authReq = rt?.authRequired ?? config.AUTH_REQUIRED;
+    const msConfigured = rt?.configured ?? isMicrosoftSsoConfigured;
+    const demoEnabled = rt?.demoLoginEnabled ?? isDemoLoginEnabled;
+
+    let principal = null;
+    if (users) {
+      try {
+        principal = resolveRequestPrincipal(req, users, adminGroup ?? undefined);
+      } catch {
+        principal = null;
+      }
+    } else {
+      const sso = resolvePrincipal(req, adminGroup ?? undefined);
+      if (sso) {
+        principal = {
+          id: null,
+          email: null,
+          displayName: sso.user ?? "utilisateur-entra",
+          role: sso.role,
+          permissions: ROLE_PERMISSIONS[sso.role],
+          allowedConnections: [],
+          authMode: "entra" as const,
+        };
+      }
+    }
+
+    if (principal) {
+      return {
+        authRequired: false,
+        disabled: false,
+        authMode: principal.authMode,
+        role: principal.role,
+        permissions: principal.permissions,
+        user: principal.displayName,
+        email: principal.email,
+        entraConfigured: Boolean(adminGroup) || msConfigured,
+        microsoftConfigured: msConfigured,
+        demoLoginEnabled: demoEnabled,
+      };
+    }
+
+    return {
+      authRequired: authReq || Boolean(config.ADMIN_TOKEN),
+      disabled: !config.ADMIN_TOKEN && isProduction && !msConfigured && !demoEnabled,
+      authMode: authReq ? ("microsoft" as const) : config.ADMIN_TOKEN ? ("token" as const) : ("open" as const),
+      role: authReq ? ("viewer" as const) : ("admin" as const),
+      permissions: authReq ? ([] as const) : ROLE_PERMISSIONS.admin,
+      user: null,
+      email: null,
+      entraConfigured: Boolean(adminGroup) || msConfigured,
+      microsoftConfigured: msConfigured,
+      demoLoginEnabled: demoEnabled,
+    };
+  });
+
+  const requirePerm = (perm: Permission) => async (req: FastifyRequest) => {
+    checkPermission(req, users, ssoSettings, perm);
+  };
+
+  await app.register(async (secured) => {
+    secured.addHook("preHandler", async (req) => {
+      const principal = checkPermission(req, users, ssoSettings, "alerts:write");
+      const params = (req.params ?? {}) as { id?: string };
+      // Sur une route ciblant une connexion, vérifie aussi les connexions autorisées de l'utilisateur.
+      if (
+        principal &&
+        params.id &&
+        req.url.startsWith("/api/admin/connections/") &&
+        !canAccessConnection(principal.allowedConnections, params.id)
+      ) {
+        throw new HttpError(403, "Accès refusé pour cette connexion");
+      }
+    });
+
+    secured.get("/api/admin/connections", async (req) => {
+      const adminGroup = ssoSettings?.getRuntime().adminGroup ?? config.ENTRA_ADMIN_GROUP;
+      const principal = users ? resolveRequestPrincipal(req, users, adminGroup ?? undefined) : null;
+      return repo.list().filter((c) => !principal || canAccessConnection(principal.allowedConnections, c.id));
+    });
+
+    secured.post("/api/admin/connections", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
+      const input = normalize(inputSchema.parse(req.body));
+      if (input.auth === "service_principal" && !input.clientSecret) throw new HttpError(400, "Secret client requis");
+      const created = repo.create(input);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "connection",
+        action: "connection.create",
+        targetType: "connection",
+        targetId: created.id,
+        targetName: created.name,
+        summary: `Création connexion « ${created.name} » (${created.kind})`,
+        meta: { kind: created.kind, auth: created.auth, enabled: created.enabled },
+      });
+      return reply.code(201).send(created);
+    });
+
+    secured.put("/api/admin/connections/:id", { preHandler: requirePerm("connections:write") }, async (req) => {
+      const id = idOf(req);
+      const existing = repo.get(id);
+      if (!existing) throw new HttpError(404, "Connexion introuvable");
+      const input = normalize(inputSchema.parse(req.body));
+      // Passer en service principal exige un secret, sauf s'il est déjà stocké.
+      if (input.auth === "service_principal" && !input.clientSecret && !existing.hasSecret) {
+        throw new HttpError(400, "Secret client requis");
+      }
+      const updated = repo.update(id, input);
+      if (!updated) throw new HttpError(404, "Connexion introuvable");
+      registry.invalidate(id);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "connection",
+        action: "connection.update",
+        targetType: "connection",
+        targetId: id,
+        targetName: updated.name,
+        summary: `Modification connexion « ${updated.name} »`,
+        meta: { kind: updated.kind, auth: updated.auth, enabled: updated.enabled },
+      });
+      return updated;
+    });
+
+    secured.delete("/api/admin/connections/:id", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
+      const id = idOf(req);
+      const existing = repo.get(id);
+      if (!repo.remove(id)) throw new HttpError(404, "Connexion introuvable");
+      registry.invalidate(id);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "connection",
+        action: "connection.delete",
+        targetType: "connection",
+        targetId: id,
+        targetName: existing?.name ?? id,
+        summary: `Suppression connexion « ${existing?.name ?? id} »`,
+      });
+      return reply.code(204).send();
+    });
+
+    // --- Function Apps d'une connexion ---
+    secured.get("/api/admin/connections/:id/function-apps", async (req) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      return functionApps.list(id);
+    });
+
+    secured.post("/api/admin/connections/:id/function-apps", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      const created = functionApps.create(id, functionAppSchema.parse(req.body));
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "function_app",
+        action: "function_app.create",
+        targetType: "function_app",
+        targetId: created.id,
+        targetName: created.name,
+        summary: `Ajout Function App « ${created.name} »`,
+        meta: { connectionId: id, apiIds: created.apiIds },
+      });
+      return reply.code(201).send(created);
+    });
+
+    secured.put("/api/admin/function-apps/:id", { preHandler: requirePerm("connections:write") }, async (req) => {
+      const updated = functionApps.update(idOf(req), functionAppSchema.parse(req.body));
+      if (!updated) throw new HttpError(404, "Function App introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "function_app",
+        action: "function_app.update",
+        targetType: "function_app",
+        targetId: updated.id,
+        targetName: updated.name,
+        summary: `Modification Function App « ${updated.name} »`,
+        meta: { apiIds: updated.apiIds },
+      });
+      return updated;
+    });
+
+    secured.delete("/api/admin/function-apps/:id", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
+      const id = idOf(req);
+      const existing = functionApps.get(id);
+      if (!functionApps.remove(id)) throw new HttpError(404, "Function App introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "function_app",
+        action: "function_app.delete",
+        targetType: "function_app",
+        targetId: id,
+        targetName: existing?.name ?? id,
+        summary: `Suppression Function App « ${existing?.name ?? id} »`,
+      });
+      return reply.code(204).send();
+    });
+
+    // Vérifie l'accès à l'Application Insights et mesure ce qu'on y trouve (24 h).
+    secured.post("/api/admin/function-apps/:id/test", { preHandler: requirePerm("connections:write") }, async (req) => {
+      const fa = functionApps.get(idOf(req));
+      if (!fa) throw new HttpError(404, "Function App introuvable");
+      let ok = false;
+      let message: string;
+      try {
+        const svc = registry.build(fa.connectionId);
+        const [r] = (await svc?.backend([{ name: fa.name, resourceId: fa.resourceId }], "24h")) ?? [];
+        ok = Boolean(r?.ok);
+        message = !r
+          ? "Connexion introuvable"
+          : r.ok
+            ? `${r.requests.toLocaleString("fr-FR")} requêtes, ${r.failed} en échec, ${r.exceptions} exceptions sur 24 h · ${r.instances} instance(s)`
+            : (r.detail ?? r.error ?? "Échec");
+      } catch (e) {
+        message = e instanceof Error ? e.message : String(e);
+      }
+      functionApps.recordTest(fa.id, ok, message);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "function_app",
+        action: "function_app.test",
+        targetType: "function_app",
+        targetId: fa.id,
+        targetName: fa.name,
+        summary: `Test Function App « ${fa.name} » : ${ok ? "OK" : "Échec"}`,
+        status: ok ? "ok" : "error",
+      });
+      return { ok, message };
+    });
+
+    // --- Canaux de notification (Teams) ---
+    secured.get("/api/admin/channels", async () => channels.list());
+
+    secured.post("/api/admin/channels", { preHandler: requirePerm("channels:write") }, async (req, reply) => {
+      const input = channelSchema.parse(req.body);
+      if (!input.url) throw new HttpError(400, "URL du webhook requise");
+      const host = assertAllowedChannelUrl(input.url, input.kind, config.WEBHOOK_ALLOWED_HOSTS).hostname;
+      const created = channels.create({ ...input, url: input.url }, host);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "channel",
+        action: "channel.create",
+        targetType: "channel",
+        targetId: created.id,
+        targetName: created.name,
+        summary: `Création canal « ${created.name} » (${created.kind} · ${host})`,
+        meta: { kind: created.kind, host, minSeverity: created.minSeverity, enabled: created.enabled },
+      });
+      return reply.code(201).send(created);
+    });
+
+    secured.put("/api/admin/channels/:id", { preHandler: requirePerm("channels:write") }, async (req) => {
+      const id = idOf(req);
+      const input = channelSchema.parse(req.body);
+      const host = input.url ? assertAllowedChannelUrl(input.url, input.kind, config.WEBHOOK_ALLOWED_HOSTS).hostname : undefined;
+      const updated = channels.update(id, input, host);
+      if (!updated) throw new HttpError(404, "Canal introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "channel",
+        action: "channel.update",
+        targetType: "channel",
+        targetId: id,
+        targetName: updated.name,
+        summary: `Modification canal « ${updated.name} »`,
+        meta: { kind: updated.kind, host: updated.host, minSeverity: updated.minSeverity, enabled: updated.enabled },
+      });
+      return updated;
+    });
+
+    secured.delete("/api/admin/channels/:id", { preHandler: requirePerm("channels:write") }, async (req, reply) => {
+      const id = idOf(req);
+      const existing = channels.list().find((c) => c.id === id);
+      if (!channels.remove(id)) throw new HttpError(404, "Canal introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "channel",
+        action: "channel.delete",
+        targetType: "channel",
+        targetId: id,
+        targetName: existing?.name ?? id,
+        summary: `Suppression canal « ${existing?.name ?? id} »`,
+      });
+      return reply.code(204).send();
+    });
+
+    // Envoie un message de test: l'erreur est renvoyée à l'administrateur pour qu'il corrige le canal.
+    secured.post("/api/admin/channels/:id/test", { preHandler: requirePerm("channels:write") }, async (req) => {
+      const id = idOf(req);
+      const existing = channels.list().find((c) => c.id === id);
+      try {
+        await teams.sendTest(id, {
+          type: "test",
+          connectionId: "demo",
+          connectionName: "Test",
+          apiId: "exemple-api",
+          health: "down",
+          reason: "errors",
+          startedAt: new Date().toISOString(),
+        });
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "channel",
+          action: "channel.test",
+          targetType: "channel",
+          targetId: id,
+          targetName: existing?.name ?? id,
+          summary: `Test notification canal « ${existing?.name ?? id} » : OK`,
+        });
+        return { ok: true, message: "Message de test envoyé" };
+      } catch (e) {
+        if (e instanceof HttpError && e.statusCode === 404) throw e;
+        const msg = e instanceof Error ? e.message : String(e);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "channel",
+          action: "channel.test",
+          targetType: "channel",
+          targetId: id,
+          targetName: existing?.name ?? id,
+          summary: `Test notification canal « ${existing?.name ?? id} » en échec : ${msg.slice(0, 120)}`,
+          status: "error",
+        });
+        return { ok: false, message: msg };
+      }
+    });
+
+    // Teste la connexion enregistrée et mesure l'historique réellement disponible.
+    secured.post("/api/admin/connections/:id/test", { preHandler: requirePerm("connections:write") }, async (req) => {
+      const id = idOf(req);
+      const conn = repo.get(id);
+      if (!conn) throw new HttpError(404, "Connexion introuvable");
+
+      let ok = true;
+      let message: string;
+      let history: HistoryInfo | null = null;
+      try {
+        const svc = registry.build(id);
+        if (svc instanceof LogAnalyticsService) {
+          history = await svc.history();
+          message = history.rows
+            ? `${history.rows.toLocaleString("fr-FR")} requêtes, ${history.apis} API, du ${history.firstAt} au ${history.lastAt}`
+            : "Connexion OK mais aucune donnée dans ApiManagementGatewayLogs: vérifier les diagnostic settings de l'APIM";
+        } else {
+          message = "Données fictives (aucune connexion Azure)";
+        }
+      } catch (e) {
+        ok = false;
+        // L'administrateur a besoin du détail Azure; le client normal, lui, ne le voit jamais.
+        const detail = e instanceof Error && e.cause instanceof Error ? e.cause.message : e instanceof Error ? e.message : String(e);
+        message = detail.replace(/\s+/g, " ").slice(0, 400);
+        app.log.warn({ err: e, connectionId: id }, "Test de connexion en échec");
+      }
+      repo.recordTest(id, ok, message);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "connection",
+        action: "connection.test",
+        targetType: "connection",
+        targetId: id,
+        targetName: conn.name,
+        summary: `Test connexion « ${conn.name} » : ${ok ? "OK" : "Échec"}`,
+        status: ok ? "ok" : "error",
+      });
+      return { ok, message, history };
+    });
+
+    // --- Seuils de santé et objectifs SLO par connexion ---
+    secured.put("/api/admin/connections/:id/thresholds", async (req) => {
+      const id = idOf(req);
+      const conn = repo.get(id);
+      if (!conn) throw new HttpError(404, "Connexion introuvable");
+      const input = thresholdsSchema.parse(req.body);
+      const saved = thresholds.set(id, input);
+      registry.invalidate(id);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "threshold",
+        action: "threshold.update",
+        targetType: "connection",
+        targetId: id,
+        targetName: conn.name,
+        summary: `Seuils connexion « ${conn.name} » mis à jour`,
+        meta: {
+          errorCodes: saved.errorCodes,
+          ignoredCodes: saved.ignoredCodes,
+          sloTarget: saved.sloTarget,
+          degradedP95Ms: saved.degradedP95Ms,
+        },
+      });
+      return saved;
+    });
+
+    secured.delete("/api/admin/connections/:id/thresholds", async (req) => {
+      const id = idOf(req);
+      const conn = repo.get(id);
+      if (!conn) throw new HttpError(404, "Connexion introuvable");
+      const reset = thresholds.reset(id);
+      registry.invalidate(id);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "threshold",
+        action: "threshold.reset",
+        targetType: "connection",
+        targetId: id,
+        targetName: conn.name,
+        summary: `Réinitialisation seuils connexion « ${conn.name} »`,
+      });
+      return reset;
+    });
+
+    secured.put("/api/admin/connections/:id/apis/:apiId/thresholds", async (req) => {
+      const { id, apiId } = z.object({ id: z.string().max(64), apiId: z.string().regex(/^[\w.\-]{1,128}$/) }).parse(req.params);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      const input = thresholdsSchema.parse(req.body);
+      const saved = thresholds.setForApi(id, apiId, input);
+      registry.invalidate(id);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "threshold",
+        action: "threshold.api.update",
+        targetType: "api",
+        targetId: `${id}/${apiId}`,
+        targetName: apiId,
+        summary: `Seuils & codes HTTP modifiés pour l'API « ${apiId} »`,
+        meta: {
+          connectionId: id,
+          errorCodes: saved.errorCodes,
+          ignoredCodes: saved.ignoredCodes,
+          sloTarget: saved.sloTarget,
+          degradedP95Ms: saved.degradedP95Ms,
+        },
+      });
+      return saved;
+    });
+
+    secured.delete("/api/admin/connections/:id/apis/:apiId/thresholds", async (req) => {
+      const { id, apiId } = z.object({ id: z.string().max(64), apiId: z.string().regex(/^[\w.\-]{1,128}$/) }).parse(req.params);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      const reset = thresholds.resetForApi(id, apiId);
+      registry.invalidate(id);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "threshold",
+        action: "threshold.api.reset",
+        targetType: "api",
+        targetId: `${id}/${apiId}`,
+        targetName: apiId,
+        summary: `Suppression surcharge seuils pour l'API « ${apiId} »`,
+        meta: { connectionId: id },
+      });
+      return reset;
+    });
+
+    // --- Règles d'événements personnalisées ---
+    secured.get("/api/admin/connections/:id/rules", async (req) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      return { rules: rules.list(id), events: rules.listEvents(id, 50) };
+    });
+
+    secured.post("/api/admin/connections/:id/rules", async (req, reply) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      const input = ruleSchema.parse(req.body);
+      const created = rules.create(id, { ...input, apiId: input.apiId || null });
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "rule",
+        action: "rule.create",
+        targetType: "rule",
+        targetId: created.id,
+        targetName: created.name,
+        summary: `Création règle « ${created.name} » (${created.metric} >= ${created.threshold})`,
+        meta: { apiId: created.apiId, family: created.family, metric: created.metric, severity: created.severity },
+      });
+      return reply.code(201).send(created);
+    });
+
+    secured.put("/api/admin/rules/:id", async (req) => {
+      const input = ruleSchema.parse(req.body);
+      const updated = rules.update(idOf(req), { ...input, apiId: input.apiId || null });
+      if (!updated) throw new HttpError(404, "Règle introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "rule",
+        action: "rule.update",
+        targetType: "rule",
+        targetId: updated.id,
+        targetName: updated.name,
+        summary: `Modification règle « ${updated.name} »`,
+        meta: { enabled: updated.enabled, threshold: updated.threshold, severity: updated.severity },
+      });
+      return updated;
+    });
+
+    secured.delete("/api/admin/rules/:id", async (req, reply) => {
+      const id = idOf(req);
+      const existing = rules.get(id);
+      if (!rules.remove(id)) throw new HttpError(404, "Règle introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "rule",
+        action: "rule.delete",
+        targetType: "rule",
+        targetId: id,
+        targetName: existing?.name ?? id,
+        summary: `Suppression règle « ${existing?.name ?? id} »`,
+      });
+      return reply.code(204).send();
+    });
+
+    secured.post("/api/admin/rules/:id/test", async (req) => {
+      const rule = rules.get(idOf(req));
+      if (!rule) throw new HttpError(404, "Règle introuvable");
+      const svc = registry.build(rule.connectionId);
+      if (!svc) throw new HttpError(404, "Connexion introuvable");
+      const apps = functionApps.list(rule.connectionId);
+      const res = await evaluateRule(rule, svc, apps);
+      rules.recordEval(rule.id, res);
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "rule",
+        action: "rule.test",
+        targetType: "rule",
+        targetId: rule.id,
+        targetName: rule.name,
+        summary: `Test règle « ${rule.name} » : ${res.triggered ? "déclenchée" : "OK"} (valeur ${res.value})`,
+      });
+      return res;
+    });
+
+    secured.post("/api/admin/connections/:id/rules/evaluate", async (req) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      const svc = registry.build(id);
+      if (!svc) throw new HttpError(404, "Connexion introuvable");
+      const apps = functionApps.list(id);
+      const list = rules.list(id).filter((r) => r.enabled);
+      for (const r of list) {
+        const res = await evaluateRule(r, svc, apps);
+        const was = r.lastEval?.triggered ?? false;
+        rules.recordEval(r.id, res);
+        if (res.triggered && !was) rules.recordEvent(r, res);
+      }
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "rule",
+        action: "rule.evaluate",
+        targetType: "connection",
+        targetId: id,
+        targetName: id,
+        summary: `Évaluation manuelle de ${list.length} règle(s)`,
+      });
+      return { rules: rules.list(id), events: rules.listEvents(id, 50) };
+    });
+
+    // --- Fenêtres de maintenance et mises en silence ---
+    secured.get("/api/admin/connections/:id/maintenances", async (req) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      return maintenances.list(id);
+    });
+
+    secured.post("/api/admin/connections/:id/maintenances", async (req, reply) => {
+      const id = idOf(req);
+      if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+      const input = maintenanceSchema.parse(req.body);
+      const created = maintenances.create(id, { ...input, apiId: input.apiId || null });
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "maintenance",
+        action: "maintenance.create",
+        targetType: "maintenance",
+        targetId: created.id,
+        targetName: created.apiId ?? id,
+        summary: `Maintenance programmée : ${created.reason}`,
+        meta: { apiId: created.apiId, startsAt: created.startsAt, endsAt: created.endsAt },
+      });
+      return reply.code(201).send(created);
+    });
+
+    secured.delete("/api/admin/maintenances/:id", async (req, reply) => {
+      const id = idOf(req);
+      if (!maintenances.remove(id)) throw new HttpError(404, "Fenêtre de maintenance introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "maintenance",
+        action: "maintenance.delete",
+        targetType: "maintenance",
+        targetId: id,
+        summary: "Suppression fenêtre de maintenance",
+      });
+      return reply.code(204).send();
+    });
+
+    // --- Gestion des utilisateurs et des droits (Admin uniquement) ---
+    if (users) {
+      const userCreateSchema = z.object({
+        email: z.string().trim().email().max(160),
+        displayName: z.string().trim().min(1).max(120),
+        role: z.enum(["admin", "operator", "viewer"]),
+        allowedConnections: z.array(z.string().max(64)).max(50).optional().default([]),
+        active: z.boolean().optional().default(true),
+      });
+
+      const userUpdateSchema = z.object({
+        displayName: z.string().trim().min(1).max(120).optional(),
+        role: z.enum(["admin", "operator", "viewer"]).optional(),
+        allowedConnections: z.array(z.string().max(64)).max(50).optional(),
+        active: z.boolean().optional(),
+      });
+
+      secured.get("/api/admin/users", { preHandler: requirePerm("users:manage") }, async () => users.list());
+
+      secured.post("/api/admin/users", { preHandler: requirePerm("users:manage") }, async (req, reply) => {
+        const input = userCreateSchema.parse(req.body);
+        const created = users.create({ ...input, provider: "microsoft" });
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "user",
+          action: "user.create",
+          targetType: "user",
+          targetId: created.id,
+          targetName: created.email,
+          summary: `Création utilisateur « ${created.displayName} » (${created.email}, rôle ${created.role})`,
+          meta: { role: created.role, allowedConnections: created.allowedConnections, active: created.active },
+        });
+        return reply.code(201).send(created);
+      });
+
+      secured.put("/api/admin/users/:id", { preHandler: requirePerm("users:manage") }, async (req) => {
+        const id = idOf(req);
+        const before = users.get(id);
+        const patch = userUpdateSchema.parse(req.body);
+        const updated = users.update(id, patch);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "user",
+          action: "user.update",
+          targetType: "user",
+          targetId: updated.id,
+          targetName: updated.email,
+          summary: `Modification utilisateur « ${updated.displayName} » (${updated.role}, ${updated.active ? "actif" : "désactivé"})`,
+          meta: {
+            beforeRole: before?.role,
+            afterRole: updated.role,
+            beforeActive: before?.active,
+            afterActive: updated.active,
+            allowedConnections: updated.allowedConnections,
+          },
+        });
+        return updated;
+      });
+
+      secured.delete("/api/admin/users/:id", { preHandler: requirePerm("users:manage") }, async (req, reply) => {
+        const id = idOf(req);
+        const existing = users.get(id);
+        if (!users.remove(id)) throw new HttpError(404, "Utilisateur introuvable");
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "user",
+          action: "user.delete",
+          targetType: "user",
+          targetId: id,
+          targetName: existing?.email ?? id,
+          summary: `Suppression utilisateur « ${existing?.displayName ?? id} » (${existing?.email ?? ""})`,
+        });
+        return reply.code(204).send();
+      });
+
+      secured.post("/api/admin/users/:id/revoke-sessions", { preHandler: requirePerm("users:manage") }, async (req) => {
+        const u = users.get(idOf(req));
+        if (!u) throw new HttpError(404, "Utilisateur introuvable");
+        users.revokeAllSessions(u.id);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "user",
+          action: "user.revoke_sessions",
+          targetType: "user",
+          targetId: u.id,
+          targetName: u.email,
+          summary: `Révocation des sessions pour « ${u.displayName} »`,
+        });
+        return { ok: true };
+      });
+    }
+
+    // --- Configuration SSO Microsoft Entra ID (Admin uniquement) ---
+    if (ssoSettings) {
+      const ssoSchema = z.object({
+        enabled: z.boolean(),
+        tenantId: z.string().trim().max(128).nullable().optional(),
+        clientId: z.string().trim().max(128).nullable().optional(),
+        clientSecret: z.string().max(512).nullable().optional(),
+        clearClientSecret: z.boolean().optional().default(false),
+        redirectUri: z.string().trim().url("URI de redirection invalide").nullable().optional().or(z.literal("")),
+        adminGroup: z.string().trim().max(160).nullable().optional(),
+        authRequired: z.boolean(),
+        demoLoginEnabled: z.boolean(),
+      });
+
+      secured.get("/api/admin/sso", { preHandler: requirePerm("users:manage") }, async () => ssoSettings.getDto());
+
+      secured.put("/api/admin/sso", { preHandler: requirePerm("users:manage") }, async (req) => {
+        const input = ssoSchema.parse(req.body);
+        const saved = ssoSettings.save({
+          ...input,
+          redirectUri: input.redirectUri || null,
+        });
+        if (saved.demoLoginEnabled && users) users.ensureDemoUsers();
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "sso",
+          action: "sso.update",
+          targetType: "sso",
+          targetId: "microsoft",
+          targetName: saved.tenantId ?? "Entra ID",
+          summary: `Mise à jour configuration SSO Microsoft (activé=${saved.enabled}, authRequired=${saved.authRequired}, démo=${saved.demoLoginEnabled})`,
+          meta: {
+            enabled: saved.enabled,
+            tenantId: saved.tenantId,
+            authRequired: saved.authRequired,
+            demoLoginEnabled: saved.demoLoginEnabled,
+            hasClientSecret: saved.hasClientSecret,
+          },
+        });
+        return saved;
+      });
+
+      secured.post("/api/admin/sso/test", { preHandler: requirePerm("users:manage") }, async (req) => {
+        const { tenantId } = z.object({ tenantId: z.string().trim().max(128).nullable().optional() }).parse(req.body ?? {});
+        const res = await ssoSettings.testDiscovery(tenantId);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "sso",
+          action: "sso.test",
+          targetType: "sso",
+          targetId: "microsoft",
+          targetName: tenantId ?? undefined,
+          summary: `Test tenant Entra ID : ${res.ok ? "OK" : "Échec"}`,
+          status: res.ok ? "ok" : "error",
+        });
+        return res;
+      });
+    }
+
+    // --- Journal d'audit (Admin uniquement) ---
+    if (audit) {
+      const auditQuerySchema = z.object({
+        category: z
+          .enum(["all", "auth", "connection", "function_app", "channel", "threshold", "rule", "maintenance", "user", "sso"])
+          .default("all"),
+        status: z.enum(["all", "ok", "error"]).default("all"),
+        q: z.string().max(120).optional(),
+        limit: z.coerce.number().int().min(1).max(500).default(100),
+        offset: z.coerce.number().int().min(0).default(0),
+      });
+
+      secured.get("/api/admin/audit", { preHandler: requirePerm("users:manage") }, async (req) => {
+        const q = auditQuerySchema.parse(req.query);
+        return audit.list(q);
+      });
+
+      secured.get("/api/admin/audit/export", { preHandler: requirePerm("users:manage") }, async (req, reply) => {
+        const q = auditQuerySchema.parse(req.query);
+        const res = audit.list({ category: q.category, status: q.status, q: q.q, limit: 500, offset: 0 });
+        const csv = audit.toCsv(res.items);
+        reply.header("Content-Type", "text/csv; charset=utf-8");
+        reply.header("Content-Disposition", 'attachment; filename="apim-monitor-audit.csv"');
+        return csv;
+      });
+    }
+  });
+}

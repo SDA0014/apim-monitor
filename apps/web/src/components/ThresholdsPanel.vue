@@ -1,0 +1,180 @@
+<script setup lang="ts">
+import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { reactive, ref, watch } from "vue";
+import { admin, api } from "../lib/api";
+import type { AdminConnection } from "../types";
+import HttpCodesConfig from "./HttpCodesConfig.vue";
+
+const props = defineProps<{ connections: AdminConnection[] }>();
+const qc = useQueryClient();
+
+const selectedId = ref(props.connections[0]?.id ?? "demo");
+watch(
+  () => props.connections,
+  (list) => {
+    if (list.length && !list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
+  },
+);
+
+const q = useQuery({
+  queryKey: ["thresholds", selectedId],
+  queryFn: () => api.thresholds(selectedId.value),
+  enabled: () => Boolean(selectedId.value),
+});
+
+// Édition en unités lisibles (%, ms).
+const form = reactive({
+  degradedPct: 2,
+  downPct: 10,
+  degradedP95Ms: 800,
+  trafficDropPct: 20,
+  sloPct: 99.9,
+  errorCodes: ["5xx"] as string[],
+  ignoredCodes: [] as number[],
+});
+
+const savedMsg = ref("");
+const errorMsg = ref("");
+
+watch(
+  () => q.data.value,
+  (t) => {
+    if (!t) return;
+    form.degradedPct = +(t.degradedErrorRate * 100).toFixed(2);
+    form.downPct = +(t.downErrorRate * 100).toFixed(2);
+    form.degradedP95Ms = t.degradedP95Ms;
+    form.trafficDropPct = +(t.trafficDropRatio * 100).toFixed(1);
+    form.sloPct = +(t.sloTarget * 100).toFixed(3);
+    form.errorCodes = [...(t.errorCodes ?? ["5xx"])];
+    form.ignoredCodes = [...(t.ignoredCodes ?? [])];
+  },
+  { immediate: true },
+);
+
+const invalidate = () => {
+  qc.invalidateQueries({ queryKey: ["thresholds", selectedId.value] });
+  qc.invalidateQueries({ queryKey: ["api-thresholds"] });
+  qc.invalidateQueries({ queryKey: ["overview"] });
+  qc.invalidateQueries({ queryKey: ["requests"] });
+  qc.invalidateQueries({ queryKey: ["api-timeseries"] });
+  qc.invalidateQueries({ queryKey: ["api-operations"] });
+};
+
+const save = useMutation({
+  mutationFn: () =>
+    admin.updateThresholds(selectedId.value, {
+      degradedErrorRate: form.degradedPct / 100,
+      downErrorRate: form.downPct / 100,
+      degradedP95Ms: Math.round(form.degradedP95Ms),
+      trafficDropRatio: form.trafficDropPct / 100,
+      sloTarget: form.sloPct / 100,
+      errorCodes: form.errorCodes,
+      ignoredCodes: form.ignoredCodes,
+    }),
+  onSuccess: () => {
+    errorMsg.value = "";
+    savedMsg.value = "Seuils enregistrés et appliqués à la surveillance.";
+    invalidate();
+  },
+  onError: (e) => {
+    savedMsg.value = "";
+    errorMsg.value = e.message;
+  },
+});
+
+const reset = useMutation({
+  mutationFn: () => admin.resetThresholds(selectedId.value),
+  onSuccess: () => {
+    errorMsg.value = "";
+    savedMsg.value = "Seuils réinitialisés aux valeurs par défaut.";
+    invalidate();
+  },
+  onError: (e) => {
+    savedMsg.value = "";
+    errorMsg.value = e.message;
+  },
+});
+
+const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
+</script>
+
+<template>
+  <section class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-base font-semibold text-slate-900 dark:text-white">Seuils de santé & Objectif SLO</h2>
+        <p class="text-xs text-slate-500 dark:text-slate-400">
+          Personnalise les règles qui déclenchent les états Dégradée / En panne et l'objectif de disponibilité affiché sur la Vue d'ensemble.
+        </p>
+      </div>
+      <select v-model="selectedId" aria-label="Connexion à configurer" class="input-surface h-9 px-3 text-sm font-medium">
+        <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }}</option>
+      </select>
+    </div>
+
+    <form class="card-surface space-y-4 p-5" @submit.prevent="save.mutate()">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-medium text-slate-500 dark:text-slate-400">
+          Configuration active :
+          <strong class="text-slate-900 dark:text-white">{{ q.data.value?.custom ? "Personnalisée" : "Valeurs par défaut" }}</strong>
+        </span>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Taux 5xx « Dégradée » (%)
+          <input v-model.number="form.degradedPct" type="number" step="0.1" min="0.1" max="99" required :class="field" />
+          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 2 %</span>
+        </label>
+
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Taux 5xx « En panne » (%)
+          <input v-model.number="form.downPct" type="number" step="0.1" min="0.5" max="100" required :class="field" />
+          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 10 %</span>
+        </label>
+
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Latence p95 « Dégradée » (ms)
+          <input v-model.number="form.degradedP95Ms" type="number" step="50" min="50" max="60000" required :class="field" />
+          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 800 ms</span>
+        </label>
+
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Chute de trafic vs veille (%)
+          <input v-model.number="form.trafficDropPct" type="number" step="1" min="1" max="99" required :class="field" />
+          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Alerte si trafic &lt; X % de la veille (défaut : 20 %)</span>
+        </label>
+
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Objectif SLO disponibilité (%)
+          <input v-model.number="form.sloPct" type="number" step="0.01" min="80" max="99.999" required :class="field" />
+          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 99,9 %</span>
+        </label>
+      </div>
+
+      <HttpCodesConfig v-model:error-codes="form.errorCodes" v-model:ignored-codes="form.ignoredCodes" />
+
+      <p v-if="errorMsg" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ errorMsg }}</p>
+      <p v-if="savedMsg" class="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">{{ savedMsg }}</p>
+
+      <div class="flex flex-wrap gap-2">
+        <button
+          type="submit"
+          :disabled="save.isPending.value"
+          class="rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
+        >
+          {{ save.isPending.value ? "Enregistrement…" : "Enregistrer les seuils" }}
+        </button>
+        <button
+          v-if="q.data.value?.custom"
+          type="button"
+          :disabled="reset.isPending.value"
+          class="rounded-lg border border-slate-300 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          @click="reset.mutate()"
+        >
+          Réinitialiser par défaut
+        </button>
+      </div>
+    </form>
+  </section>
+</template>

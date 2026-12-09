@@ -1,0 +1,26 @@
+node_modules
+dist
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+Thumbs.db
+
+# Extraits de logs APIM / exports locaux (données internes)
+query_data.csv
+samples/
+*.csv
+*.tsv
+*.xls
+*.xlsx
+*.log
+
+# Base SQLite et clé de chiffrement locales
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+secret.key

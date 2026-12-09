@@ -1,0 +1,161 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { extname, join, resolve, sep } from "node:path";
+import cors from "@fastify/cors";
+import Fastify, { type FastifyInstance } from "fastify";
+import { ZodError } from "zod";
+import { AuditRepo } from "./audit.js";
+import { ChangeSeenRepo } from "./changeStore.js";
+import { ChannelRepo } from "./channels.js";
+import { ConnectionRepo } from "./connections.js";
+import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction, microsoftRedirectUri } from "./config.js";
+import { loadSecretKey } from "./crypto.js";
+import { openDb } from "./db.js";
+import { HttpError } from "./errors.js";
+import { FunctionAppRepo } from "./functionApps.js";
+import { IncidentRepo } from "./incidents.js";
+import { MaintenanceRepo } from "./maintenances.js";
+import { Monitor } from "./monitor.js";
+import { TeamsNotifier } from "./notify.js";
+import { adminRoutes } from "./routes/admin.js";
+import { authRoutes } from "./routes/auth.js";
+import { metricsRoutes } from "./routes/metrics.js";
+import { WatchRuleRepo } from "./rules.js";
+import { MetricsRegistry } from "./services/registry.js";
+import { SsoSettingsRepo } from "./ssoSettings.js";
+import { ThresholdRepo } from "./thresholds.js";
+import { UserRepo } from "./users.js";
+
+export async function buildApp() {
+  const app = Fastify({ logger: true });
+  await app.register(cors, { origin: config.WEB_ORIGIN, credentials: true, methods: ["GET", "POST", "PUT", "DELETE"] });
+
+  app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
+    if (err instanceof ZodError) return reply.code(400).send({ error: "Paramètres invalides", details: err.issues });
+    // Les HttpError et les erreurs Fastify 4xx (JSON invalide...) ont un message sûr à montrer.
+    const status = err.statusCode ?? 500;
+    if (status < 500) return reply.code(status).send({ error: err.message });
+    app.log.error(err);
+    // Un HttpError 5xx (ex: 502 source injoignable) porte un message neutre; le reste reste opaque.
+    return reply.code(status).send({ error: err instanceof HttpError ? err.message : "Erreur interne" });
+  });
+
+  if (!config.ADMIN_TOKEN) {
+    app.log.warn(
+      isProduction ? "ADMIN_TOKEN absent: administration désactivée" : "ADMIN_TOKEN absent: administration ouverte (dev uniquement)",
+    );
+  }
+
+  const db = openDb(config.DATA_DIR, config.SQLITE_JOURNAL_MODE);
+  app.addHook("onClose", async () => db.close());
+  const key = loadSecretKey({ env: config.APP_SECRET_KEY, dataDir: config.DATA_DIR, production: isProduction });
+  const repo = new ConnectionRepo(db, key);
+  const thresholds = new ThresholdRepo(db);
+  const registry = new MetricsRegistry(repo, config.EVENTS_SHOW_ACTOR, thresholds);
+
+  const incidents = new IncidentRepo(db);
+  const channels = new ChannelRepo(db, key);
+  const functionApps = new FunctionAppRepo(db);
+  const rules = new WatchRuleRepo(db);
+  const maintenances = new MaintenanceRepo(db);
+  const users = new UserRepo(db);
+  const audit = new AuditRepo(db);
+  const ssoSettings = new SsoSettingsRepo(db, key, {
+    enabled: isMicrosoftSsoConfigured,
+    tenantId: config.ENTRA_TENANT_ID ?? null,
+    clientId: config.ENTRA_CLIENT_ID ?? null,
+    clientSecret: config.ENTRA_CLIENT_SECRET ?? null,
+    customRedirectUri: config.ENTRA_REDIRECT_URI ?? null,
+    defaultRedirectUri: microsoftRedirectUri,
+    adminGroup: config.ENTRA_ADMIN_GROUP ?? null,
+    authRequired: config.AUTH_REQUIRED,
+    demoLoginEnabled: isDemoLoginEnabled,
+  });
+  if (ssoSettings.getRuntime().demoLoginEnabled) users.ensureDemoUsers();
+  const teams = new TeamsNotifier(
+    channels,
+    { publicUrl: (config.PUBLIC_URL ?? config.WEB_ORIGIN).replace(/\/$/, ""), allowedHosts: config.WEBHOOK_ALLOWED_HOSTS },
+    app.log,
+  );
+
+  await app.register(authRoutes, { users, ssoSettings, audit, secretKey: key });
+  await app.register(metricsRoutes, { registry, repo, incidents, functionApps, thresholds, rules, maintenances, users, ssoSettings });
+  await app.register(adminRoutes, { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, users, ssoSettings, audit });
+
+  // Surveillance en tâche de fond: démarre une fois le serveur prêt, s'arrête avec lui.
+  if (config.MONITOR_INTERVAL_SECONDS > 0) {
+    const monitor = new Monitor({
+      repo,
+      incidents,
+      registry,
+      notifier: teams,
+      changesSeen: new ChangeSeenRepo(db),
+      functionApps,
+      rules,
+      maintenances,
+      log: app.log,
+      cfg: {
+        confirmChecks: config.MONITOR_CONFIRM_CHECKS,
+        resolveChecks: config.MONITOR_RESOLVE_CHECKS,
+        sourceFailureChecks: config.MONITOR_SOURCE_FAILURE_CHECKS,
+        includeMock: config.MONITOR_INCLUDE_DEMO,
+        changesCheckMs: config.MONITOR_CHANGES_SECONDS * 1000,
+      },
+    });
+    app.addHook("onReady", async () => monitor.start(config.MONITOR_INTERVAL_SECONDS * 1000));
+    app.addHook("onClose", async () => monitor.stop());
+  } else {
+    app.log.warn("Surveillance en tâche de fond désactivée (MONITOR_INTERVAL_SECONDS=0)");
+  }
+
+  if (config.WEB_DIST_DIR) {
+    registerSpaStatic(app, config.WEB_DIST_DIR);
+  }
+  return app;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".map": "application/json; charset=utf-8",
+};
+
+function registerSpaStatic(app: FastifyInstance, distDir: string) {
+  const root = resolve(distDir);
+  const indexPath = join(root, "index.html");
+  if (!existsSync(indexPath)) {
+    app.log.warn({ distDir: root }, "WEB_DIST_DIR défini mais index.html introuvable");
+    return;
+  }
+
+  app.setNotFoundHandler((req, reply) => {
+    const rawPath = (req.url.split("?")[0] ?? "/").trim();
+    if ((req.method !== "GET" && req.method !== "HEAD") || rawPath.startsWith("/api/")) {
+      return reply.code(404).send({ error: "Route introuvable" });
+    }
+
+    let rel = "";
+    try {
+      rel = decodeURIComponent(rawPath).replace(/^\/+/, "");
+    } catch {
+      rel = "";
+    }
+    const candidate = resolve(root, rel);
+    const safe = candidate === root || candidate.startsWith(root + sep);
+    const filePath = safe && rel && existsSync(candidate) && statSync(candidate).isFile() ? candidate : indexPath;
+    const ext = extname(filePath).toLowerCase();
+
+    reply.header("Content-Type", MIME_TYPES[ext] ?? "application/octet-stream");
+    reply.header(
+      "Cache-Control",
+      filePath !== indexPath && rawPath.startsWith("/assets/") ? "public, max-age=31536000, immutable" : "no-cache",
+    );
+    return reply.send(readFileSync(filePath));
+  });
+}

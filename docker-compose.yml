@@ -1,0 +1,28 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      WEB_ORIGIN: "http://localhost:8080"
+      # Obligatoires en production (voir .env.example)
+      ADMIN_TOKEN: "${ADMIN_TOKEN:?Définir ADMIN_TOKEN dans .env (16 caractères minimum)}"
+      APP_SECRET_KEY: "${APP_SECRET_KEY:?Définir APP_SECRET_KEY dans .env (openssl rand -base64 32)}"
+    volumes:
+      - data:/data # base SQLite des connexions
+    expose:
+      - "3000"
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    depends_on:
+      - api
+    ports:
+      - "8080:80"
+
+volumes:
+  data:

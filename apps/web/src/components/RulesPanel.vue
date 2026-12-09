@@ -1,0 +1,505 @@
+<script setup lang="ts">
+import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { computed, reactive, ref, watch } from "vue";
+import { admin, api } from "../lib/api";
+import type { AdminConnection, Range, RuleEvalResult, RuleFamily, RuleMetric, RuleSeverity, WatchRule, WatchRuleInput } from "../types";
+import Icon from "./layout/Icon.vue";
+
+const props = defineProps<{ connections: AdminConnection[] }>();
+const qc = useQueryClient();
+
+const selectedId = ref(props.connections[0]?.id ?? "demo");
+watch(
+  () => props.connections,
+  (list) => {
+    if (list.length && !list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
+  },
+);
+
+const q = useQuery({
+  queryKey: ["admin-rules", selectedId],
+  queryFn: () => admin.rules(selectedId.value),
+  enabled: computed(() => Boolean(selectedId.value)),
+});
+
+const knownApisQ = useQuery({
+  queryKey: ["overview", selectedId, "7d"],
+  queryFn: () => api.overview(selectedId.value, "7d"),
+  enabled: computed(() => Boolean(selectedId.value)),
+  retry: false,
+});
+const knownApis = computed(() =>
+  (knownApisQ.data.value ?? [])
+    .map((a) => a.apiId)
+    .filter((id) => id !== "_unresolved")
+    .sort(),
+);
+
+const FAMILY_META: Record<RuleFamily, { label: string; badge: string }> = {
+  apim: {
+    label: "Passerelle APIM",
+    badge: "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800",
+  },
+  backend: {
+    label: "Backend Function App",
+    badge: "bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800",
+  },
+  activity: {
+    label: "Activité Azure",
+    badge: "bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800",
+  },
+};
+
+const METRIC_OPTIONS: Record<
+  RuleFamily,
+  { value: RuleMetric; label: string; targetLabel: string; targetPlaceholder: string; unit: string; defaultThreshold: number }[]
+> = {
+  apim: [
+    { value: "status_code", label: "Codes HTTP précis (401, 429, 5xx…)", targetLabel: "Code(s) HTTP (séparés par virgule)", targetPlaceholder: "401,403 ou 429 ou 5xx", unit: "occ.", defaultThreshold: 10 },
+    { value: "operation_errors", label: "Erreurs 5xx sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "InfosCompteClient (vide = toutes)", unit: "err.", defaultThreshold: 5 },
+    { value: "operation_latency", label: "Latence p95 sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "InfosCompteClient (vide = toutes)", unit: "ms", defaultThreshold: 800 },
+  ],
+  backend: [
+    { value: "exception_type", label: "Type d'exception Application Insights", targetLabel: "Motif d'exception ou méthode", targetPlaceholder: "TimeoutException (vide = toutes)", unit: "exc.", defaultThreshold: 3 },
+    { value: "dependency_failures", label: "Échecs sur une dépendance externe", targetLabel: "Nom ou type de dépendance", targetPlaceholder: "Snowflake, PDF Renderer, SQL…", unit: "échecs", defaultThreshold: 1 },
+    { value: "dependency_latency", label: "Latence p95 d'une dépendance externe", targetLabel: "Nom ou type de dépendance", targetPlaceholder: "Snowflake, SQL, HTTP…", unit: "ms", defaultThreshold: 500 },
+    { value: "host_restarts", label: "Démarrages / arrêts d'hôtes Functions", targetLabel: "Type ('start' ou 'stop')", targetPlaceholder: "start (ou stop pour Stopping JobHost)", unit: "évén.", defaultThreshold: 5 },
+  ],
+  activity: [
+    { value: "failed_change", label: "Déploiement ou opération Azure en échec", targetLabel: "Ressource ou motif (optionnel)", targetPlaceholder: "func-snowflake-prd (vide = tout échec)", unit: "échecs", defaultThreshold: 1 },
+    { value: "change_kind", label: "Type de changement Azure", targetLabel: "Type (deployment, config, slot_swap, api_change, restart)", targetPlaceholder: "api_change", unit: "évén.", defaultThreshold: 1 },
+    { value: "azure_operation", label: "Opération Azure personnalisée", targetLabel: "Motif d'opération ou ressource", targetPlaceholder: "POLICIES/WRITE ou SLOTSSWAP", unit: "évén.", defaultThreshold: 1 },
+  ],
+};
+
+const PRESETS: { label: string; input: WatchRuleInput }[] = [
+  {
+    label: "Pic 401/403 (Auth)",
+    input: { name: "Pic d'erreurs 401/403", family: "apim", metric: "status_code", target: "401,403", apiId: null, threshold: 5, windowRange: "1h", severity: "degraded", notifyTeams: true, enabled: true },
+  },
+  {
+    label: "Throttling 429",
+    input: { name: "Limitation de débit (HTTP 429)", family: "apim", metric: "status_code", target: "429", apiId: null, threshold: 10, windowRange: "1h", severity: "degraded", notifyTeams: true, enabled: true },
+  },
+  {
+    label: "Dépendance en échec",
+    input: { name: "Échec dépendance SQL/HTTP", family: "backend", metric: "dependency_failures", target: "", apiId: null, threshold: 1, windowRange: "1h", severity: "down", notifyTeams: true, enabled: true },
+  },
+  {
+    label: "Redémarrages Functions",
+    input: { name: "Arrêts hôte JobHost", family: "backend", metric: "host_restarts", target: "stop", apiId: null, threshold: 3, windowRange: "1h", severity: "info", notifyTeams: false, enabled: true },
+  },
+  {
+    label: "Policy APIM modifiée",
+    input: { name: "Modification de policy APIM", family: "activity", metric: "azure_operation", target: "POLICIES/WRITE", apiId: null, threshold: 1, windowRange: "24h", severity: "info", notifyTeams: true, enabled: true },
+  },
+];
+
+const editing = ref<WatchRule | "new" | null>(null);
+const formError = ref("");
+const form = reactive<WatchRuleInput>({
+  name: "",
+  family: "apim",
+  metric: "status_code",
+  target: "",
+  apiId: null,
+  threshold: 5,
+  windowRange: "1h",
+  severity: "degraded",
+  notifyTeams: true,
+  enabled: true,
+});
+
+const currentMetricMeta = computed(
+  () => METRIC_OPTIONS[form.family].find((m) => m.value === form.metric) ?? METRIC_OPTIONS[form.family][0]!,
+);
+
+function onFamilyChange() {
+  const first = METRIC_OPTIONS[form.family][0]!;
+  form.metric = first.value;
+  form.threshold = first.defaultThreshold;
+}
+
+function onMetricChange() {
+  form.threshold = currentMetricMeta.value.defaultThreshold;
+}
+
+function startEdit(r: WatchRule | "new") {
+  editing.value = r;
+  formError.value = "";
+  if (r === "new") {
+    Object.assign(form, {
+      name: "",
+      family: "apim" as RuleFamily,
+      metric: "status_code" as RuleMetric,
+      target: "",
+      apiId: null,
+      threshold: 10,
+      windowRange: "1h" as Range,
+      severity: "degraded" as RuleSeverity,
+      notifyTeams: true,
+      enabled: true,
+    });
+  } else {
+    Object.assign(form, {
+      name: r.name,
+      family: r.family,
+      metric: r.metric,
+      target: r.target ?? "",
+      apiId: r.apiId,
+      threshold: r.threshold,
+      windowRange: r.windowRange,
+      severity: r.severity,
+      notifyTeams: r.notifyTeams,
+      enabled: r.enabled,
+    });
+  }
+}
+
+function applyPreset(preset: WatchRuleInput) {
+  Object.assign(form, { ...preset, target: preset.target ?? "" });
+}
+
+const invalidate = () => {
+  qc.invalidateQueries({ queryKey: ["admin-rules", selectedId.value] });
+  qc.invalidateQueries({ queryKey: ["rules", selectedId.value] });
+};
+
+const testResults = ref<Record<string, RuleEvalResult | "running">>({});
+
+async function runTest(id: string) {
+  testResults.value[id] = "running";
+  try {
+    testResults.value[id] = await admin.testRule(id);
+  } catch (e) {
+    testResults.value[id] = { triggered: false, value: 0, summary: (e as Error).message, details: [] };
+  }
+  invalidate();
+}
+
+const save = useMutation({
+  mutationFn: () => {
+    const payload: WatchRuleInput = {
+      name: form.name.trim(),
+      family: form.family,
+      metric: form.metric,
+      target: form.target?.trim() || null,
+      apiId: form.apiId || null,
+      threshold: Number(form.threshold),
+      windowRange: form.windowRange,
+      severity: form.severity,
+      notifyTeams: form.notifyTeams,
+      enabled: form.enabled,
+    };
+    return editing.value && editing.value !== "new" ? admin.updateRule(editing.value.id, payload) : admin.createRule(selectedId.value, payload);
+  },
+  onSuccess: async (saved) => {
+    editing.value = null;
+    formError.value = "";
+    invalidate();
+    await runTest(saved.id);
+  },
+  onError: (e) => (formError.value = e.message),
+});
+
+const toggleEnabled = useMutation({
+  mutationFn: (r: WatchRule) =>
+    admin.updateRule(r.id, {
+      name: r.name,
+      family: r.family,
+      metric: r.metric,
+      target: r.target,
+      apiId: r.apiId,
+      threshold: r.threshold,
+      windowRange: r.windowRange,
+      severity: r.severity,
+      notifyTeams: r.notifyTeams,
+      enabled: !r.enabled,
+    }),
+  onSuccess: invalidate,
+});
+
+const evaluateAll = useMutation({
+  mutationFn: () => admin.evaluateRules(selectedId.value),
+  onSuccess: invalidate,
+});
+
+const remove = useMutation({
+  mutationFn: (id: string) => admin.removeRule(id),
+  onSuccess: invalidate,
+});
+
+function confirmRemove(r: WatchRule) {
+  if (confirm(`Supprimer la règle « ${r.name} » ?`)) remove.mutate(r.id);
+}
+
+const sevClass = (s: RuleSeverity) =>
+  s === "down"
+    ? "bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300"
+    : s === "degraded"
+      ? "bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300"
+      : "bg-sky-100 text-sky-700 dark:bg-sky-950/70 dark:text-sky-300";
+
+const sevLabel = (s: RuleSeverity) => (s === "down" ? "En panne" : s === "degraded" ? "Dégradée" : "Info");
+const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
+</script>
+
+<template>
+  <section class="space-y-5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 class="text-base font-semibold text-slate-900 dark:text-white">Règles & Événements à surveiller</h2>
+        <p class="text-xs text-slate-500 dark:text-slate-400">
+          Définis des événements précis à détecter (codes HTTP, routes lentes, exceptions, dépendances, déploiements Azure) avec alerte Teams.
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <select v-model="selectedId" aria-label="Connexion" class="input-surface h-8 px-2.5 text-xs font-medium">
+          <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }}</option>
+        </select>
+        <button
+          type="button"
+          :disabled="evaluateAll.isPending.value"
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          @click="evaluateAll.mutate()"
+        >
+          <Icon name="zap" class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+          {{ evaluateAll.isPending.value ? "Évaluation…" : "Tout évaluer" }}
+        </button>
+        <button
+          v-if="!editing"
+          type="button"
+          class="h-8 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white transition-colors hover:bg-sky-500"
+          @click="startEdit('new')"
+        >
+          Nouvelle règle
+        </button>
+      </div>
+    </div>
+
+    <!-- Formulaire création / édition -->
+    <form v-if="editing" class="card-surface space-y-4 p-5" @submit.prevent="save.mutate()">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="font-semibold text-slate-900 dark:text-white">
+          {{ editing === "new" ? "Nouvelle règle de surveillance" : "Modifier la règle" }}
+        </h3>
+      </div>
+
+      <!-- Modèles rapides -->
+      <div v-if="editing === 'new'" class="space-y-1.5">
+        <div class="text-xs font-medium text-slate-500 dark:text-slate-400">Modèles rapides :</div>
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="p in PRESETS"
+            :key="p.label"
+            type="button"
+            class="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-sky-950/60"
+            @click="applyPreset(p.input)"
+          >
+            + {{ p.label }}
+          </button>
+        </div>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Nom de la règle
+          <input v-model="form.name" required maxlength="80" placeholder="Ex : Pic d'erreurs 401 sur gl-api" :class="field" />
+        </label>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Famille d'événement
+          <select v-model="form.family" :class="field" @change="onFamilyChange">
+            <option value="apim">Passerelle APIM (codes, routes, latence)</option>
+            <option value="backend">Backend Function App (exceptions, dépendances, hôtes)</option>
+            <option value="activity">Activité Azure (déploiements, config, policies)</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Événement mesuré
+          <select v-model="form.metric" :class="field" @change="onMetricChange">
+            <option v-for="m in METRIC_OPTIONS[form.family]" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </label>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          API ciblée <span class="font-normal text-slate-400">(optionnel)</span>
+          <select v-model="form.apiId" :class="field">
+            <option :value="null">Toutes les API de la connexion</option>
+            <option v-for="id in knownApis" :key="id" :value="id">{{ id }}</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-4">
+        <label class="block text-sm font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
+          {{ currentMetricMeta.targetLabel }}
+          <input v-model="form.target" maxlength="120" :placeholder="currentMetricMeta.targetPlaceholder" :class="[field, 'font-mono']" />
+        </label>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Seuil ({{ currentMetricMeta.unit }})
+          <input v-model.number="form.threshold" type="number" min="0" step="1" required :class="[field, 'font-mono']" />
+        </label>
+        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Fenêtre
+          <select v-model="form.windowRange" :class="field">
+            <option value="1h">1 heure</option>
+            <option value="6h">6 heures</option>
+            <option value="24h">24 heures</option>
+            <option value="7d">7 jours</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-6">
+        <label class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-300">
+          Gravité
+          <select v-model="form.severity" class="input-surface px-2.5 py-1 text-xs">
+            <option value="info">Info</option>
+            <option value="degraded">Dégradée</option>
+            <option value="down">En panne</option>
+          </select>
+        </label>
+        <label class="flex items-center gap-2 text-sm">
+          <input v-model="form.notifyTeams" type="checkbox" /> Notifier sur Teams au déclenchement
+        </label>
+        <label class="flex items-center gap-2 text-sm">
+          <input v-model="form.enabled" type="checkbox" /> Règle active
+        </label>
+      </div>
+
+      <p v-if="formError" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ formError }}</p>
+
+      <div class="flex gap-2">
+        <button
+          type="submit"
+          :disabled="save.isPending.value"
+          class="rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+        >
+          {{ save.isPending.value ? "Enregistrement…" : "Enregistrer et tester" }}
+        </button>
+        <button type="button" class="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs dark:border-slate-700" @click="editing = null">
+          Annuler
+        </button>
+      </div>
+    </form>
+
+    <!-- Liste des règles -->
+    <p v-if="q.isPending.value" class="text-sm text-slate-500">Chargement…</p>
+    <p v-else-if="q.error.value" class="text-sm text-red-600">Erreur: {{ q.error.value.message }}</p>
+    <p v-else-if="!q.data.value?.rules.length && !editing" class="card-surface p-5 text-sm text-slate-600 dark:text-slate-400">
+      Aucune règle personnalisée sur cette connexion. Crée une règle pour surveiller un code HTTP, une exception ou un déploiement précis.
+    </p>
+
+    <ul v-else class="space-y-3">
+      <li v-for="r in q.data.value?.rules" :key="r.id" class="card-surface p-4">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <strong class="text-sm text-slate-900 dark:text-white">{{ r.name }}</strong>
+          <span class="rounded-md border px-2 py-0.5 text-[11px] font-medium" :class="FAMILY_META[r.family].badge">
+            {{ FAMILY_META[r.family].label }}
+          </span>
+          <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="sevClass(r.severity)">
+            {{ sevLabel(r.severity) }}
+          </span>
+          <span v-if="r.apiId" class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+            {{ r.apiId }}
+          </span>
+          <span v-if="!r.enabled" class="rounded bg-slate-200 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+            En pause
+          </span>
+
+          <div class="ml-auto flex flex-wrap gap-1.5 text-xs">
+            <button
+              type="button"
+              class="rounded-md border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              :disabled="testResults[r.id] === 'running'"
+              @click="runTest(r.id)"
+            >
+              {{ testResults[r.id] === "running" ? "Test…" : "Tester" }}
+            </button>
+            <button
+              type="button"
+              class="rounded-md border border-slate-300 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              @click="toggleEnabled.mutate(r)"
+            >
+              {{ r.enabled ? "Pause" : "Activer" }}
+            </button>
+            <button
+              type="button"
+              class="rounded-md border border-slate-300 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              @click="startEdit(r)"
+            >
+              Modifier
+            </button>
+            <button
+              type="button"
+              class="rounded-md border border-red-300 px-2.5 py-1 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
+              @click="confirmRemove(r)"
+            >
+              Supprimer
+            </button>
+          </div>
+        </div>
+
+        <p class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+          Critère : <code class="font-mono">{{ r.metric }}</code>
+          <template v-if="r.target"> · cible <code class="font-mono text-slate-700 dark:text-slate-300">{{ r.target }}</code></template>
+          · seuil <strong class="tabular-nums">{{ r.threshold }}</strong> sur <strong>{{ r.windowRange }}</strong>
+          · {{ r.notifyTeams ? "alerte Teams active" : "sans alerte Teams" }}
+        </p>
+
+        <!-- Résultat du test en direct ou de la dernière évaluation -->
+        <div
+          v-if="testResults[r.id] && testResults[r.id] !== 'running'"
+          class="mt-2.5 rounded-lg border px-3 py-2 text-xs"
+          :class="
+            (testResults[r.id] as RuleEvalResult).triggered
+              ? 'border-red-200 bg-red-50/70 text-red-800 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
+              : 'border-emerald-200 bg-emerald-50/70 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200'
+          "
+        >
+          <div class="font-semibold">
+            {{ (testResults[r.id] as RuleEvalResult).triggered ? "● Déclenchée" : "✓ Conforme" }} —
+            {{ (testResults[r.id] as RuleEvalResult).summary }}
+          </div>
+          <ul v-if="(testResults[r.id] as RuleEvalResult).details.length" class="mt-1 space-y-0.5 font-mono text-[11px] opacity-90">
+            <li v-for="(d, idx) in (testResults[r.id] as RuleEvalResult).details" :key="idx">• {{ d }}</li>
+          </ul>
+        </div>
+        <div v-else-if="r.lastEval" class="mt-2 flex items-center gap-2 text-xs">
+          <span
+            class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium"
+            :class="
+              r.lastEval.triggered
+                ? 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300'
+                : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300'
+            "
+          >
+            {{ r.lastEval.triggered ? "Déclenchée" : "OK" }}
+          </span>
+          <span class="text-slate-600 dark:text-slate-300">{{ r.lastEval.summary }}</span>
+          <span class="ml-auto tabular-nums text-slate-400">{{ fmtDate(r.lastEval.at) }}</span>
+        </div>
+      </li>
+    </ul>
+
+    <!-- Historique récent des déclenchements -->
+    <section v-if="q.data.value?.events.length" class="card-surface p-4">
+      <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+        Derniers déclenchements enregistrés
+      </h3>
+      <ul class="divide-y divide-slate-100 text-xs dark:divide-slate-800">
+        <li v-for="ev in q.data.value.events.slice(0, 10)" :key="ev.id" class="flex flex-wrap items-center justify-between gap-2 py-2">
+          <div class="flex items-center gap-2">
+            <span class="rounded-full px-2 py-0.5 text-[10px] font-semibold" :class="sevClass(ev.severity)">{{ sevLabel(ev.severity) }}</span>
+            <span class="font-medium text-slate-900 dark:text-white">{{ ev.ruleName }}</span>
+            <span class="text-slate-500 dark:text-slate-400">— {{ ev.summary }}</span>
+          </div>
+          <span class="tabular-nums text-slate-400">{{ fmtDate(ev.triggeredAt) }}</span>
+        </li>
+      </ul>
+    </section>
+  </section>
+</template>
