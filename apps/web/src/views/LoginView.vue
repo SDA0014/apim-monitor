@@ -16,7 +16,19 @@ const redirectTarget = computed(() => {
   return raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
 });
 
-const urlAuthError = computed(() => (typeof route.query.auth_error === "string" ? route.query.auth_error : ""));
+const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  oauth_denied: "Connexion Microsoft annulée ou refusée par le fournisseur d'identité.",
+  sso_unconfigured: "Le SSO Microsoft Entra ID n'est pas configuré sur le serveur.",
+  invalid_state: "Session OAuth2 invalide ou expirée. Merci de relancer la connexion.",
+  session_expired: "La session d'authentification a expiré, merci de réessayer.",
+  account_disabled: "Ce compte utilisateur est désactivé. Contacte un administrateur.",
+  auth_failed: "Échec de validation du jeton Microsoft Entra ID. Merci de réessayer.",
+};
+
+const urlAuthError = computed(() => {
+  const code = typeof route.query.auth_error === "string" ? route.query.auth_error : "";
+  return AUTH_ERROR_MESSAGES[code] ?? "";
+});
 
 async function handleDemoLogin(email: string) {
   errorMsg.value = "";

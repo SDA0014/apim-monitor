@@ -4,6 +4,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import Fastify from "fastify";
+import { ZodError } from "zod";
+import { buildApp } from "./app.js";
 import { AuditRepo } from "./audit.js";
 import { ChangeSeenRepo } from "./changeStore.js";
 import { APP_INSIGHTS_RESOURCE_ID, FunctionAppRepo } from "./functionApps.js";
@@ -12,16 +15,36 @@ import { annotateChanges, classifyOperation, concernsApi, parseResourceId, toCha
 import { ChannelRepo } from "./channels.js";
 import { ConnectionRepo } from "./connections.js";
 import { openDb } from "./db.js";
+import { HttpError } from "./errors.js";
 import { IncidentRepo } from "./incidents.js";
 import { decide, Monitor, type MonitorConfig } from "./monitor.js";
-import { assertAllowedChannelUrl, assertAllowedWebhook, buildChangeCard, buildRuleCard, buildSlackPayload, buildTeamsCard, buildWebhookPayload, DEFAULT_ALLOWED_HOSTS, TeamsNotifier, type ChangeNotice, type NotifyEvent, type RuleNotice } from "./notify.js";
-import { resolvePrincipal } from "./auth.js";
+import {
+  assertAllowedChannelUrl,
+  assertAllowedWebhook,
+  assertResolvedHostPublic,
+  buildChangeCard,
+  buildRuleCard,
+  buildSlackPayload,
+  buildTeamsCard,
+  buildWebhookPayload,
+  DEFAULT_ALLOWED_HOSTS,
+  isPrivateIp,
+  sendWebhook,
+  TeamsNotifier,
+  type ChangeNotice,
+  type NotifyEvent,
+  type RuleNotice,
+} from "./notify.js";
+import { resolvePrincipal, SESSION_COOKIE } from "./auth.js";
 import { computeHealth, DEFAULT_THRESHOLDS } from "./health.js";
 import { isClient4xxCode, isErrorCode, isIgnoredCode, kqlClient4xxCondition, kqlErrorCondition, matchesCodeToken } from "./httpCodes.js";
 import { MaintenanceRepo } from "./maintenances.js";
+import { createRateLimiter } from "./rateLimit.js";
+import { adminRoutes } from "./routes/admin.js";
 import { evaluateRule } from "./ruleEngine.js";
 import { WatchRuleRepo } from "./rules.js";
 import { MockService } from "./services/mock.service.js";
+import { MetricsRegistry } from "./services/registry.js";
 import { SsoSettingsRepo } from "./ssoSettings.js";
 import { ThresholdRepo } from "./thresholds.js";
 import { buildMicrosoftAuthUrl, createPkcePair, sanitizeReturnTo, signStateCookie, verifyMicrosoftIdToken, verifyStateCookie } from "./oidc.js";
@@ -892,15 +915,19 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     assert.equal(whP.source, "apim-monitor");
   });
 
-  it("resolvePrincipal distingue admin et lecteur via Entra ID Easy Auth", () => {
+  it("resolvePrincipal ignore les en-têtes proxy par défaut et distingue admin/lecteur si trustProxyAuth=true", () => {
     const adminPayload = Buffer.from(JSON.stringify({ userDetails: "alice@exemple.fr", userRoles: ["authenticated", "Admin"] })).toString("base64");
     const viewerPayload = Buffer.from(JSON.stringify({ userDetails: "bob@exemple.fr", userRoles: ["authenticated"] })).toString("base64");
 
-    const a = resolvePrincipal({ headers: { "x-ms-client-principal": adminPayload } } as never);
+    // Par défaut (sans trustProxyAuth: true), ces en-têtes falsifiables doivent être ignorés.
+    assert.equal(resolvePrincipal({ headers: { "x-ms-client-principal": adminPayload } } as never), null);
+    assert.equal(resolvePrincipal({ headers: { "x-auth-user": "mallory@evil.fr", "x-auth-roles": "admin" } } as never), null);
+
+    const a = resolvePrincipal({ headers: { "x-ms-client-principal": adminPayload } } as never, undefined, { trustProxyAuth: true });
     assert.equal(a?.role, "admin");
     assert.equal(a?.user, "alice@exemple.fr");
 
-    const v = resolvePrincipal({ headers: { "x-ms-client-principal": viewerPayload } } as never, "grp-admins");
+    const v = resolvePrincipal({ headers: { "x-ms-client-principal": viewerPayload } } as never, "grp-admins", { trustProxyAuth: true });
     assert.equal(v?.role, "viewer");
     assert.equal(v?.user, "bob@exemple.fr");
   });
@@ -1370,5 +1397,228 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("sécurité (non-régression audit)", () => {
+  it("SSRF : bloque IPv4-mapped IPv6 et hôtes publics résolvant vers une IP privée", async () => {
+    assert.equal(isPrivateIp("::ffff:127.0.0.1"), true);
+    assert.equal(isPrivateIp("::ffff:169.254.169.254"), true);
+    assert.equal(isPrivateIp("::ffff:7f00:1"), true);
+    assert.equal(isPrivateIp("100.64.0.1"), true);
+    assert.equal(isPrivateIp("192.168.1.1"), true);
+    assert.equal(isPrivateIp("93.184.216.34"), false);
+
+    await assert.rejects(
+      () => assertResolvedHostPublic("rebind.exemple.com", async () => [{ address: "169.254.169.254" }]),
+      /privée ou interne/i,
+    );
+    await assert.rejects(
+      () => assertResolvedHostPublic("internal.exemple.com", async () => [{ address: "10.0.0.5" }]),
+      /privée ou interne/i,
+    );
+    await assert.doesNotReject(() => assertResolvedHostPublic("public.exemple.com", async () => [{ address: "93.184.216.34" }]));
+
+    await assert.rejects(() =>
+      sendWebhook(
+        "webhook",
+        "https://rebind.exemple.com/hook",
+        { ok: true },
+        DEFAULT_ALLOWED_HOSTS,
+        (async () => new Response("ok", { status: 200 })) as typeof fetch,
+        async () => [{ address: "127.0.0.1" }],
+      ),
+    );
+  });
+
+  it("IDOR & RBAC : un opérateur limité à connA ne peut modifier/supprimer/tester les ressources de connB ni lire les canaux ou secrets", async () => {
+    const db = openDb(":memory:");
+    const key = randomBytes(32);
+    const repo = new ConnectionRepo(db, key);
+    const connA = repo.create({
+      name: "Recette",
+      kind: "loganalytics",
+      workspaceId: "11111111-1111-1111-1111-111111111111",
+      auth: "host",
+      enabled: true,
+    });
+    const connB = repo.create({
+      name: "Production",
+      kind: "loganalytics",
+      workspaceId: "22222222-2222-2222-2222-222222222222",
+      auth: "host",
+      enabled: true,
+    });
+    const thresholds = new ThresholdRepo(db);
+    const registry = new MetricsRegistry(repo, false, thresholds);
+    const channels = new ChannelRepo(db, key);
+    channels.create(
+      { name: "Teams Prod", kind: "teams", url: "https://webhook.office.com/webhookb2/secret", minSeverity: "down", enabled: true, notifyChanges: false },
+      "webhook.office.com",
+    );
+    const functionApps = new FunctionAppRepo(db);
+    const rules = new WatchRuleRepo(db);
+    const ruleB = rules.create(connB.id, {
+      name: "Règle Prod",
+      family: "apim",
+      metric: "status_code",
+      target: "5xx",
+      apiId: null,
+      threshold: 1,
+      windowRange: "1h",
+      severity: "down",
+      notifyTeams: true,
+      enabled: true,
+    });
+    const maintenances = new MaintenanceRepo(db);
+    const maintB = maintenances.create(connB.id, {
+      apiId: null,
+      reason: "MEP Prod",
+      startsAt: new Date().toISOString(),
+      endsAt: new Date(Date.now() + 3_600_000).toISOString(),
+    });
+    const users = new UserRepo(db);
+    const op = users.create({
+      email: "op@exemple.fr",
+      displayName: "Opérateur Recette",
+      role: "operator",
+      allowedConnections: [connA.id],
+    });
+    const session = users.createSession(op.id);
+    const ssoSettings = new SsoSettingsRepo(db, key, {
+      enabled: false,
+      tenantId: null,
+      clientId: null,
+      clientSecret: null,
+      customRedirectUri: null,
+      defaultRedirectUri: "http://localhost:5173/api/auth/microsoft/callback",
+      adminGroup: null,
+      authRequired: true,
+      demoLoginEnabled: false,
+    });
+    const teams = new TeamsNotifier(channels, { publicUrl: "https://app.exemple.fr", allowedHosts: DEFAULT_ALLOWED_HOSTS });
+
+    const app = Fastify();
+    app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
+      if (err instanceof ZodError) return reply.code(400).send({ error: "Paramètres invalides" });
+      const status = err.statusCode ?? 500;
+      return reply.code(status).send({ error: err.message });
+    });
+    await app.register(adminRoutes, { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, users, ssoSettings });
+
+    const cookie = `${SESSION_COOKIE}=${encodeURIComponent(session.token)}`;
+
+    // 403 sur les routes enfant appartenant à connB (IDOR corrigé)
+    const putRule = await app.inject({
+      method: "PUT",
+      url: `/api/admin/rules/${ruleB.id}`,
+      headers: { cookie },
+      payload: { name: "Piratée", family: "apim", metric: "status_code", threshold: 99, windowRange: "1h", severity: "info", notifyTeams: false, enabled: false },
+    });
+    assert.equal(putRule.statusCode, 403);
+
+    const delRule = await app.inject({ method: "DELETE", url: `/api/admin/rules/${ruleB.id}`, headers: { cookie } });
+    assert.equal(delRule.statusCode, 403);
+
+    const testRule = await app.inject({ method: "POST", url: `/api/admin/rules/${ruleB.id}/test`, headers: { cookie } });
+    assert.equal(testRule.statusCode, 403);
+
+    const delMaint = await app.inject({ method: "DELETE", url: `/api/admin/maintenances/${maintB.id}`, headers: { cookie } });
+    assert.equal(delMaint.statusCode, 403);
+
+    // 403 sur GET /api/admin/channels pour un opérateur
+    const getChannels = await app.inject({ method: "GET", url: "/api/admin/channels", headers: { cookie } });
+    assert.equal(getChannels.statusCode, 403);
+
+    // GET /api/admin/connections filtre à connA et masque workspaceId pour l'opérateur
+    const getConns = await app.inject({ method: "GET", url: "/api/admin/connections", headers: { cookie } });
+    assert.equal(getConns.statusCode, 200);
+    const body = getConns.json() as { id: string; workspaceId: string | null }[];
+    assert.equal(body.length, 1);
+    assert.equal(body[0]!.id, connA.id);
+    assert.equal(body[0]!.workspaceId, null);
+
+    await app.close();
+  });
+
+  it("OIDC : refuse les tenants ouverts (common, organizations, consumers)", async () => {
+    const db = openDb(":memory:");
+    const key = randomBytes(32);
+    const repo = new SsoSettingsRepo(db, key, {
+      enabled: false,
+      tenantId: null,
+      clientId: null,
+      clientSecret: null,
+      customRedirectUri: null,
+      defaultRedirectUri: "http://localhost:5173/api/auth/microsoft/callback",
+      adminGroup: null,
+      authRequired: true,
+      demoLoginEnabled: true,
+    });
+    assert.throws(
+      () => repo.save({ enabled: true, tenantId: "common", clientId: "c1", clientSecret: "sec", authRequired: true, demoLoginEnabled: true }),
+      /Tenant ID/i,
+    );
+    await assert.rejects(
+      () => verifyMicrosoftIdToken("a.b.c", { tenantId: "common", clientId: "c1", expectedNonce: "n1" }),
+      /multi-organisations/i,
+    );
+  });
+
+  it("En-têtes HTTP de sécurité, protection CSRF cross-site, rate limiter et purge de sessions", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "apim-sec-"));
+    const prevDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = tmpDir;
+    const app = await buildApp();
+    try {
+      const healthRes = await app.inject({ method: "GET", url: "/api/health" });
+      assert.equal(healthRes.statusCode, 200);
+      assert.equal(healthRes.headers["x-content-type-options"], "nosniff");
+      assert.equal(healthRes.headers["x-frame-options"], "DENY");
+      assert.match(String(healthRes.headers["content-security-policy"]), /frame-ancestors 'none'/);
+
+      // Requête mutante authentifiée par cookie mais provenant d'une origine cross-site -> 403
+      const csrfOrigin = await app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        headers: {
+          cookie: `${SESSION_COOKIE}=fake-session`,
+          origin: "https://evil.example",
+          host: "localhost:3000",
+        },
+      });
+      assert.equal(csrfOrigin.statusCode, 403);
+
+      const csrfFetchSite = await app.inject({
+        method: "POST",
+        url: "/api/auth/logout",
+        headers: {
+          cookie: `${SESSION_COOKIE}=fake-session`,
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      assert.equal(csrfFetchSite.statusCode, 403);
+    } finally {
+      await app.close();
+      if (prevDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = prevDataDir;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Rate limiter
+    const limiter = createRateLimiter({ windowMs: 60_000, max: 2, keyPrefix: "test-rl" });
+    const fakeReq = { ip: "10.1.2.3" } as never;
+    await limiter(fakeReq);
+    await limiter(fakeReq);
+    await assert.rejects(() => limiter(fakeReq), (err: unknown) => err instanceof HttpError && err.statusCode === 429);
+
+    // Purge des sessions expirées
+    const db = openDb(":memory:");
+    const users = new UserRepo(db);
+    const u = users.create({ email: "s@exemple.fr", displayName: "Session User", role: "viewer" });
+    users.createSession(u.id, -1); // déjà expirée
+    users.createSession(u.id, 7); // valide (createSession appelle aussi pruneExpiredSessions)
+    const countRow = db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").get(u.id) as { n: number };
+    assert.equal(countRow.n, 1);
   });
 });

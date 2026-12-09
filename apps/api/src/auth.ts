@@ -1,4 +1,5 @@
 import type { FastifyRequest } from "fastify";
+import { config } from "./config.js";
 import { HttpError } from "./errors.js";
 import { parseCookies } from "./oidc.js";
 import { ROLE_PERMISSIONS, type Permission, type UserRepo, type UserRole } from "./users.js";
@@ -42,9 +43,15 @@ function parseEasyAuth(header: string): EasyAuthPrincipal | null {
 /**
  * Résout l'identité SSO Entra ID (Azure App Service Easy Auth `x-ms-client-principal`
  * ou reverse-proxy `x-auth-user` / `x-auth-roles`) et détermine le rôle `admin` ou `viewer`.
- * Retourne `null` si aucun en-tête SSO n'est présent (mode jeton / dev local).
+ * Désactivé par défaut (`trustProxyAuth` requis) pour empêcher l'usurpation d'en-têtes HTTP.
  */
-export function resolvePrincipal(req: FastifyRequest, entraAdminGroup?: string): PrincipalInfo | null {
+export function resolvePrincipal(
+  req: FastifyRequest,
+  entraAdminGroup?: string,
+  opts?: { trustProxyAuth?: boolean },
+): PrincipalInfo | null {
+  if (!opts?.trustProxyAuth) return null;
+
   const easyHeader = req.headers["x-ms-client-principal"];
   if (typeof easyHeader === "string" && easyHeader.trim()) {
     const p = parseEasyAuth(easyHeader.trim());
@@ -96,6 +103,7 @@ export function resolveRequestPrincipal(
   req: FastifyRequest,
   users: UserRepo,
   entraAdminGroup?: string,
+  opts?: { trustProxyAuth?: boolean },
 ): AuthPrincipal | null {
   const cookies = parseCookies(req.headers.cookie);
   const sessionToken = cookies[SESSION_COOKIE];
@@ -114,7 +122,9 @@ export function resolveRequestPrincipal(
     }
   }
 
-  const headerSso = resolvePrincipal(req, entraAdminGroup);
+  const headerSso = resolvePrincipal(req, entraAdminGroup, {
+    trustProxyAuth: opts?.trustProxyAuth ?? config.TRUST_PROXY_AUTH,
+  });
   if (headerSso) {
     const email = headerSso.user?.includes("@") ? headerSso.user : null;
     if (email) {

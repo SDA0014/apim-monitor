@@ -17,6 +17,7 @@ const known = useQuery({
 });
 const knownApis = computed(() => (known.data.value ?? []).map((a) => a.apiId).filter((id) => id !== "_unresolved").sort());
 
+const isOpen = ref(true);
 const editing = ref<FunctionApp | "new" | null>(null);
 const formError = ref("");
 const form = reactive({ name: "", resourceId: "", apiIds: [] as string[], custom: "" });
@@ -26,6 +27,7 @@ const results = ref<Record<string, { ok: boolean; message: string } | "running">
 const choices = computed(() => [...new Set([...knownApis.value, ...form.apiIds])].sort());
 
 function startEdit(a: FunctionApp | "new") {
+  isOpen.value = true;
   editing.value = a;
   formError.value = "";
   form.name = a === "new" ? "" : a.name;
@@ -85,11 +87,23 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
 </script>
 
 <template>
-  <details class="mt-3 rounded-lg border border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/50" :open="!!apps.data.value?.length">
-    <summary class="cursor-pointer select-none px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300">
-      Function Apps
-      <span class="ml-1 rounded-full bg-slate-200 px-1.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{ apps.data.value?.length ?? 0 }}</span>
-      <span class="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">télémétrie backend et rattachement des changements aux API</span>
+  <details
+    class="mt-3 rounded-lg border border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/50"
+    :open="isOpen"
+    @toggle="isOpen = ($event.target as HTMLDetailsElement).open"
+  >
+    <summary class="flex cursor-pointer select-none flex-wrap items-center gap-2 px-3 py-2 text-sm font-medium text-slate-700 dark:text-slate-300">
+      <span>Function Apps</span>
+      <span class="rounded-full bg-slate-200 px-1.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{ apps.data.value?.length ?? 0 }}</span>
+      <span class="text-xs font-normal text-slate-500 dark:text-slate-400">télémétrie backend et rattachement des changements aux API</span>
+      <button
+        v-if="!editing"
+        type="button"
+        class="ml-auto rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-700 transition-colors hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/60 dark:text-sky-300 dark:hover:bg-sky-950"
+        @click.stop.prevent="startEdit('new')"
+      >
+        + Ajouter une Function App
+      </button>
     </summary>
 
     <div class="space-y-3 border-t border-slate-200 p-3 dark:border-slate-800">
@@ -168,8 +182,6 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
           <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="editing = null">Annuler</button>
         </div>
       </form>
-
-      <button v-if="!editing" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium dark:border-slate-700 dark:bg-slate-900" @click="startEdit('new')">Ajouter une Function App</button>
     </div>
   </details>
 </template>

@@ -16,15 +16,7 @@
       rel="stylesheet"
     />
     <title>APIM Monitor</title>
-    <script>
-      (function () {
-        try {
-          var m = localStorage.getItem("apim-monitor.theme") || "light";
-          var dark = m === "dark" || (m === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-          if (dark) document.documentElement.classList.add("dark");
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body class="min-h-screen bg-slate-50 text-slate-900 antialiased selection:bg-sky-500/20 selection:text-sky-900 dark:bg-slate-950 dark:text-slate-100 dark:selection:text-sky-200">
     <div id="app"></div>

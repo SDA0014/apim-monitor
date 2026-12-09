@@ -228,8 +228,14 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
 
       <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
-          Tenant ID (ou <code>common</code>)
+          Tenant ID (GUID de votre organisation)
           <input v-model="ssoForm.tenantId" type="text" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" class="input-surface mt-1 w-full px-3 py-1.5 font-mono text-xs" />
+          <span
+            v-if="['common', 'organizations', 'consumers'].includes(ssoForm.tenantId.trim().toLowerCase())"
+            class="mt-1 block text-[11px] font-normal text-amber-700 dark:text-amber-400"
+          >
+            Les valeurs multi-tenants sont refusées par sécurité : saisis le GUID exact de ton tenant Entra ID.
+          </span>
         </label>
 
         <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">

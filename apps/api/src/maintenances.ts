@@ -79,6 +79,11 @@ export class MaintenanceRepo {
     return toDto(this.db.prepare("SELECT * FROM maintenances WHERE id = ?").get(id) as unknown as Row, Date.now());
   }
 
+  get(id: string): MaintenanceDto | undefined {
+    const row = this.db.prepare("SELECT * FROM maintenances WHERE id = ?").get(id) as unknown as Row | undefined;
+    return row && toDto(row, Date.now());
+  }
+
   remove(id: string): boolean {
     return this.db.prepare("DELETE FROM maintenances WHERE id = ?").run(id).changes > 0;
   }

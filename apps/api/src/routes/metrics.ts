@@ -11,6 +11,7 @@ import { reasonLabel } from "../labels.js";
 import type { MaintenanceRepo } from "../maintenances.js";
 import type { WatchRuleRepo } from "../rules.js";
 import type { MetricsRegistry } from "../services/registry.js";
+import { createRateLimiter } from "../rateLimit.js";
 import type { ThresholdRepo } from "../thresholds.js";
 import type { SsoSettingsRepo } from "../ssoSettings.js";
 import type { TimePoint, TopologyData } from "../types.js";
@@ -44,6 +45,7 @@ export async function metricsRoutes(
   },
 ) {
   const { registry, repo, incidents, functionApps, thresholds, rules, maintenances, users, ssoSettings } = opts;
+  const heavyMetricsLimit = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: "metrics-heavy" });
 
   app.addHook("preHandler", async (req) => {
     if (req.url === "/api/health") return;
@@ -111,7 +113,7 @@ export async function metricsRoutes(
   });
 
   // Page Statut Métier / Mode Écran TV: état global + historique par jour (7 j) + maintenances.
-  app.get("/api/c/:connectionId/status-page", async (req) => {
+  app.get("/api/c/:connectionId/status-page", { preHandler: heavyMetricsLimit }, async (req) => {
     const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
     const conn = repo.get(connectionId);
     if (!conn) throw new HttpError(404, "Connexion introuvable");
@@ -184,7 +186,7 @@ export async function metricsRoutes(
   });
 
   // Comparateur Avant / Après déploiement ou changement d'infrastructure.
-  app.get("/api/c/:connectionId/changes/compare", async (req) => {
+  app.get("/api/c/:connectionId/changes/compare", { preHandler: heavyMetricsLimit }, async (req) => {
     const query = z
       .object({
         time: z.string().datetime(),
@@ -281,7 +283,7 @@ export async function metricsRoutes(
   });
 
   // Générateur de Post-Mortem / Rapport d'incident (JSON structuré + Markdown prêt à copier).
-  app.get("/api/c/:connectionId/incidents/:incidentId/report", async (req) => {
+  app.get("/api/c/:connectionId/incidents/:incidentId/report", { preHandler: heavyMetricsLimit }, async (req) => {
     const { connectionId, incidentId } = z
       .object({ connectionId: connectionIdSchema, incidentId: z.string().max(100) })
       .parse(req.params);

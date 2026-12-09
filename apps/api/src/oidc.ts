@@ -10,6 +10,12 @@ export type MicrosoftIdClaims = {
   tid: string | null;
 };
 
+export const FORBIDDEN_MULTI_TENANTS = new Set(["common", "organizations", "consumers"]);
+
+export function isForbiddenMultiTenant(tenantId: string): boolean {
+  return FORBIDDEN_MULTI_TENANTS.has(tenantId.trim().toLowerCase());
+}
+
 type JwkKey = JsonWebKey & { kid?: string; kty?: string; use?: string };
 type JwksProvider = (tenantId: string, forceRefresh?: boolean) => Promise<JwkKey[]>;
 
@@ -66,6 +72,8 @@ export async function exchangeCodeForTokens(opts: {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: body.toString(),
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
   });
   const data = (await res.json().catch(() => null)) as { id_token?: string; access_token?: string; error?: string; error_description?: string } | null;
   if (!res.ok || !data?.id_token) {
@@ -80,7 +88,10 @@ async function fetchMicrosoftJwks(tenantId: string, forceRefresh = false): Promi
   if (!forceRefresh && cached && now - cached.fetchedAt < JWKS_TTL_MS) {
     return cached.keys;
   }
-  const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/discovery/v2.0/keys`);
+  const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/discovery/v2.0/keys`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  });
   if (!res.ok) throw new Error(`Impossible de récupérer les clés JWKS Microsoft (${res.status})`);
   const body = (await res.json()) as { keys?: JwkKey[] };
   const keys = body.keys ?? [];
@@ -99,10 +110,14 @@ export async function verifyMicrosoftIdToken(
     tenantId: string;
     clientId: string;
     expectedNonce: string;
+    allowMultiTenant?: boolean;
     jwksProvider?: JwksProvider;
     nowSec?: number;
   },
 ): Promise<MicrosoftIdClaims> {
+  if (!opts.allowMultiTenant && isForbiddenMultiTenant(opts.tenantId)) {
+    throw new Error("Les tenants multi-organisations (common, organizations, consumers) sont interdits : renseigne le GUID de ton tenant");
+  }
   const parts = idToken.split(".");
   if (parts.length !== 3) throw new Error("Jeton ID malformé");
   const [headerB64, payloadB64, sigB64] = parts as [string, string, string];
@@ -148,7 +163,7 @@ export async function verifyMicrosoftIdToken(
   }
 
   const tid = typeof payload.tid === "string" ? payload.tid : null;
-  const multiTenant = opts.tenantId === "common" || opts.tenantId === "organizations" || opts.tenantId === "consumers";
+  const multiTenant = opts.allowMultiTenant && isForbiddenMultiTenant(opts.tenantId);
   const expectedIssuer = multiTenant
     ? tid
       ? `https://login.microsoftonline.com/${tid}/v2.0`

@@ -256,6 +256,7 @@ export class UserRepo {
   }
 
   createSession(userId: string, ttlDays = 7): { token: string; expiresAt: string } {
+    this.pruneExpiredSessions();
     const user = this.get(userId);
     if (!user || !user.active) {
       throw new HttpError(403, "Compte utilisateur inactif ou introuvable");
@@ -295,5 +296,9 @@ export class UserRepo {
 
   revokeAllSessions(userId: string): void {
     this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+  }
+
+  pruneExpiredSessions(): number {
+    return Number(this.db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(new Date().toISOString()).changes);
   }
 }

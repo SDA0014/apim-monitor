@@ -4,10 +4,11 @@ import cors from "@fastify/cors";
 import Fastify, { type FastifyInstance } from "fastify";
 import { ZodError } from "zod";
 import { AuditRepo } from "./audit.js";
+import { SESSION_COOKIE } from "./auth.js";
 import { ChangeSeenRepo } from "./changeStore.js";
 import { ChannelRepo } from "./channels.js";
 import { ConnectionRepo } from "./connections.js";
-import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction, microsoftRedirectUri } from "./config.js";
+import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction, microsoftRedirectUri, trustProxy } from "./config.js";
 import { loadSecretKey } from "./crypto.js";
 import { openDb } from "./db.js";
 import { HttpError } from "./errors.js";
@@ -19,15 +20,79 @@ import { TeamsNotifier } from "./notify.js";
 import { adminRoutes } from "./routes/admin.js";
 import { authRoutes } from "./routes/auth.js";
 import { metricsRoutes } from "./routes/metrics.js";
+import { parseCookies } from "./oidc.js";
 import { WatchRuleRepo } from "./rules.js";
 import { MetricsRegistry } from "./services/registry.js";
 import { SsoSettingsRepo } from "./ssoSettings.js";
 import { ThresholdRepo } from "./thresholds.js";
 import { UserRepo } from "./users.js";
 
+function isAllowedOrigin(originHeader: string, hostHeader?: string): boolean {
+  let reqOrigin: string;
+  try {
+    reqOrigin = new URL(originHeader).origin;
+  } catch {
+    return false;
+  }
+  const allowed = new Set<string>();
+  try {
+    allowed.add(new URL(config.WEB_ORIGIN).origin);
+  } catch {
+    // ignoré
+  }
+  if (config.PUBLIC_URL) {
+    try {
+      allowed.add(new URL(config.PUBLIC_URL).origin);
+    } catch {
+      // ignoré
+    }
+  }
+  if (hostHeader) {
+    allowed.add(`https://${hostHeader}`);
+    allowed.add(`http://${hostHeader}`);
+  }
+  return allowed.has(reqOrigin);
+}
+
+const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
+const HTML_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
 export async function buildApp() {
-  const app = Fastify({ logger: true });
+  const app = Fastify({ logger: true, trustProxy, bodyLimit: 512 * 1024 });
   await app.register(cors, { origin: config.WEB_ORIGIN, credentials: true, methods: ["GET", "POST", "PUT", "DELETE"] });
+
+  // Protection CSRF en profondeur pour les requêtes mutantes authentifiées par cookie.
+  app.addHook("preHandler", async (req) => {
+    if (!MUTATING_METHODS.has(req.method)) return;
+    const cookies = parseCookies(req.headers.cookie);
+    if (!cookies[SESSION_COOKIE]) return;
+    const secFetchSite = req.headers["sec-fetch-site"];
+    if (secFetchSite === "cross-site") {
+      throw new HttpError(403, "Requête cross-site refusée");
+    }
+    const origin = req.headers.origin;
+    if (typeof origin === "string" && !isAllowedOrigin(origin, req.headers.host)) {
+      throw new HttpError(403, "Origine cross-site refusée");
+    }
+  });
+
+  // En-têtes de sécurité HTTP sur toutes les réponses.
+  app.addHook("onSend", async (_req, reply, payload) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    reply.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    reply.header("Cross-Origin-Opener-Policy", "same-origin");
+    if (isProduction) {
+      reply.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    if (!reply.hasHeader("Content-Security-Policy")) {
+      const ct = String(reply.getHeader("content-type") ?? "").toLowerCase();
+      reply.header("Content-Security-Policy", ct.includes("text/html") ? HTML_CSP : "default-src 'none'; frame-ancestors 'none'");
+    }
+    return payload;
+  });
 
   app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
     if (err instanceof ZodError) return reply.code(400).send({ error: "Paramètres invalides", details: err.issues });

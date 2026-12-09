@@ -15,6 +15,7 @@ import { assertAllowedChannelUrl, type TeamsNotifier } from "../notify.js";
 import { evaluateRule } from "../ruleEngine.js";
 import { FAMILY_METRICS, type RuleMetric, type WatchRuleRepo } from "../rules.js";
 import type { MetricsRegistry } from "../services/registry.js";
+import { createRateLimiter } from "../rateLimit.js";
 import type { SsoSettingsRepo } from "../ssoSettings.js";
 import type { ThresholdRepo } from "../thresholds.js";
 import { canAccessConnection, hasPermission, ROLE_PERMISSIONS, type Permission, type UserRepo } from "../users.js";
@@ -91,6 +92,20 @@ function checkPermission(
     return null;
   }
   throw new HttpError(401, "Jeton d'administration invalide");
+}
+
+function assertConnectionAccess(
+  req: FastifyRequest,
+  users: UserRepo | undefined,
+  ssoSettings: SsoSettingsRepo | undefined,
+  connectionId: string,
+) {
+  if (!users) return;
+  const adminGroup = ssoSettings?.getRuntime().adminGroup ?? config.ENTRA_ADMIN_GROUP;
+  const principal = resolveRequestPrincipal(req, users, adminGroup ?? undefined);
+  if (principal && !canAccessConnection(principal.allowedConnections, connectionId)) {
+    throw new HttpError(403, "Accès refusé pour cette connexion");
+  }
 }
 
 function logAction(
@@ -291,8 +306,12 @@ export async function adminRoutes(
     checkPermission(req, users, ssoSettings, perm);
   };
 
+  const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, keyPrefix: "admin-general" });
+  const testRateLimit = createRateLimiter({ windowMs: 60_000, max: 15, keyPrefix: "admin-test" });
+
   await app.register(async (secured) => {
     secured.addHook("preHandler", async (req) => {
+      await adminRateLimit(req);
       const principal = checkPermission(req, users, ssoSettings, "alerts:write");
       const params = (req.params ?? {}) as { id?: string };
       // Sur une route ciblant une connexion, vérifie aussi les connexions autorisées de l'utilisateur.
@@ -309,7 +328,22 @@ export async function adminRoutes(
     secured.get("/api/admin/connections", async (req) => {
       const adminGroup = ssoSettings?.getRuntime().adminGroup ?? config.ENTRA_ADMIN_GROUP;
       const principal = users ? resolveRequestPrincipal(req, users, adminGroup ?? undefined) : null;
-      return repo.list().filter((c) => !principal || canAccessConnection(principal.allowedConnections, c.id));
+      const canSeeSecretsMeta = !principal || hasPermission(principal.role, "connections:write");
+      return repo
+        .list()
+        .filter((c) => !principal || canAccessConnection(principal.allowedConnections, c.id))
+        .map((c) =>
+          canSeeSecretsMeta
+            ? c
+            : {
+                ...c,
+                workspaceId: null,
+                activityWorkspaceId: null,
+                tenantId: null,
+                clientId: null,
+                lastTest: null,
+              },
+        );
     });
 
     secured.post("/api/admin/connections", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
@@ -404,7 +438,11 @@ export async function adminRoutes(
     });
 
     secured.put("/api/admin/function-apps/:id", { preHandler: requirePerm("connections:write") }, async (req) => {
-      const updated = functionApps.update(idOf(req), functionAppSchema.parse(req.body));
+      const id = idOf(req);
+      const existing = functionApps.get(id);
+      if (!existing) throw new HttpError(404, "Function App introuvable");
+      assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+      const updated = functionApps.update(id, functionAppSchema.parse(req.body));
       if (!updated) throw new HttpError(404, "Function App introuvable");
       logAction(req, {
         audit,
@@ -424,6 +462,8 @@ export async function adminRoutes(
     secured.delete("/api/admin/function-apps/:id", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
       const id = idOf(req);
       const existing = functionApps.get(id);
+      if (!existing) throw new HttpError(404, "Function App introuvable");
+      assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
       if (!functionApps.remove(id)) throw new HttpError(404, "Function App introuvable");
       logAction(req, {
         audit,
@@ -433,16 +473,17 @@ export async function adminRoutes(
         action: "function_app.delete",
         targetType: "function_app",
         targetId: id,
-        targetName: existing?.name ?? id,
-        summary: `Suppression Function App « ${existing?.name ?? id} »`,
+        targetName: existing.name,
+        summary: `Suppression Function App « ${existing.name} »`,
       });
       return reply.code(204).send();
     });
 
     // Vérifie l'accès à l'Application Insights et mesure ce qu'on y trouve (24 h).
-    secured.post("/api/admin/function-apps/:id/test", { preHandler: requirePerm("connections:write") }, async (req) => {
+    secured.post("/api/admin/function-apps/:id/test", { preHandler: [testRateLimit, requirePerm("connections:write")] }, async (req) => {
       const fa = functionApps.get(idOf(req));
       if (!fa) throw new HttpError(404, "Function App introuvable");
+      assertConnectionAccess(req, users, ssoSettings, fa.connectionId);
       let ok = false;
       let message: string;
       try {
@@ -474,7 +515,7 @@ export async function adminRoutes(
     });
 
     // --- Canaux de notification (Teams) ---
-    secured.get("/api/admin/channels", async () => channels.list());
+    secured.get("/api/admin/channels", { preHandler: requirePerm("channels:write") }, async () => channels.list());
 
     secured.post("/api/admin/channels", { preHandler: requirePerm("channels:write") }, async (req, reply) => {
       const input = channelSchema.parse(req.body);
@@ -536,7 +577,7 @@ export async function adminRoutes(
     });
 
     // Envoie un message de test: l'erreur est renvoyée à l'administrateur pour qu'il corrige le canal.
-    secured.post("/api/admin/channels/:id/test", { preHandler: requirePerm("channels:write") }, async (req) => {
+    secured.post("/api/admin/channels/:id/test", { preHandler: [testRateLimit, requirePerm("channels:write")] }, async (req) => {
       const id = idOf(req);
       const existing = channels.list().find((c) => c.id === id);
       try {
@@ -581,7 +622,7 @@ export async function adminRoutes(
     });
 
     // Teste la connexion enregistrée et mesure l'historique réellement disponible.
-    secured.post("/api/admin/connections/:id/test", { preHandler: requirePerm("connections:write") }, async (req) => {
+    secured.post("/api/admin/connections/:id/test", { preHandler: [testRateLimit, requirePerm("connections:write")] }, async (req) => {
       const id = idOf(req);
       const conn = repo.get(id);
       if (!conn) throw new HttpError(404, "Connexion introuvable");
@@ -745,8 +786,12 @@ export async function adminRoutes(
     });
 
     secured.put("/api/admin/rules/:id", async (req) => {
+      const id = idOf(req);
+      const existing = rules.get(id);
+      if (!existing) throw new HttpError(404, "Règle introuvable");
+      assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
       const input = ruleSchema.parse(req.body);
-      const updated = rules.update(idOf(req), { ...input, apiId: input.apiId || null });
+      const updated = rules.update(id, { ...input, apiId: input.apiId || null });
       if (!updated) throw new HttpError(404, "Règle introuvable");
       logAction(req, {
         audit,
@@ -766,6 +811,8 @@ export async function adminRoutes(
     secured.delete("/api/admin/rules/:id", async (req, reply) => {
       const id = idOf(req);
       const existing = rules.get(id);
+      if (!existing) throw new HttpError(404, "Règle introuvable");
+      assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
       if (!rules.remove(id)) throw new HttpError(404, "Règle introuvable");
       logAction(req, {
         audit,
@@ -775,15 +822,16 @@ export async function adminRoutes(
         action: "rule.delete",
         targetType: "rule",
         targetId: id,
-        targetName: existing?.name ?? id,
-        summary: `Suppression règle « ${existing?.name ?? id} »`,
+        targetName: existing.name,
+        summary: `Suppression règle « ${existing.name} »`,
       });
       return reply.code(204).send();
     });
 
-    secured.post("/api/admin/rules/:id/test", async (req) => {
+    secured.post("/api/admin/rules/:id/test", { preHandler: testRateLimit }, async (req) => {
       const rule = rules.get(idOf(req));
       if (!rule) throw new HttpError(404, "Règle introuvable");
+      assertConnectionAccess(req, users, ssoSettings, rule.connectionId);
       const svc = registry.build(rule.connectionId);
       if (!svc) throw new HttpError(404, "Connexion introuvable");
       const apps = functionApps.list(rule.connectionId);
@@ -803,7 +851,7 @@ export async function adminRoutes(
       return res;
     });
 
-    secured.post("/api/admin/connections/:id/rules/evaluate", async (req) => {
+    secured.post("/api/admin/connections/:id/rules/evaluate", { preHandler: testRateLimit }, async (req) => {
       const id = idOf(req);
       if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
       const svc = registry.build(id);
@@ -859,6 +907,9 @@ export async function adminRoutes(
 
     secured.delete("/api/admin/maintenances/:id", async (req, reply) => {
       const id = idOf(req);
+      const existing = maintenances.get(id);
+      if (!existing) throw new HttpError(404, "Fenêtre de maintenance introuvable");
+      assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
       if (!maintenances.remove(id)) throw new HttpError(404, "Fenêtre de maintenance introuvable");
       logAction(req, {
         audit,
@@ -868,6 +919,7 @@ export async function adminRoutes(
         action: "maintenance.delete",
         targetType: "maintenance",
         targetId: id,
+        targetName: existing.apiId ?? existing.connectionId,
         summary: "Suppression fenêtre de maintenance",
       });
       return reply.code(204).send();
@@ -1017,7 +1069,7 @@ export async function adminRoutes(
         return saved;
       });
 
-      secured.post("/api/admin/sso/test", { preHandler: requirePerm("users:manage") }, async (req) => {
+      secured.post("/api/admin/sso/test", { preHandler: [testRateLimit, requirePerm("users:manage")] }, async (req) => {
         const { tenantId } = z.object({ tenantId: z.string().trim().max(128).nullable().optional() }).parse(req.body ?? {});
         const res = await ssoSettings.testDiscovery(tenantId);
         logAction(req, {

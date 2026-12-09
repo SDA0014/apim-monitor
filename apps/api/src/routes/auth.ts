@@ -16,11 +16,20 @@ import {
   verifyStateCookie,
 } from "../oidc.js";
 import type { SsoSettingsRepo } from "../ssoSettings.js";
+import { createRateLimiter } from "../rateLimit.js";
 import type { UserRepo } from "../users.js";
 
 const OAUTH_STATE_COOKIE = "apim_oauth_state";
 const PENDING_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING = 500;
+
+export type AuthErrorCode =
+  | "oauth_denied"
+  | "sso_unconfigured"
+  | "invalid_state"
+  | "session_expired"
+  | "account_disabled"
+  | "auth_failed";
 
 type PendingOAuth = { nonce: string; codeVerifier: string; returnTo: string; createdAt: number };
 
@@ -44,6 +53,9 @@ export async function authRoutes(
 ): Promise<void> {
   const { users, ssoSettings, audit, secretKey } = opts;
   const pending = new Map<string, PendingOAuth>();
+  const loginRateLimit = createRateLimiter({ windowMs: 60_000, max: 20, keyPrefix: "auth-login" });
+  const callbackRateLimit = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: "auth-callback" });
+  const demoRateLimit = createRateLimiter({ windowMs: 60_000, max: 20, keyPrefix: "auth-demo" });
 
   function prunePending() {
     const cutoff = Date.now() - PENDING_TTL_MS;
@@ -85,7 +97,7 @@ export async function authRoutes(
     };
   });
 
-  app.get("/api/auth/microsoft/login", async (req, reply) => {
+  app.get("/api/auth/microsoft/login", { preHandler: loginRateLimit }, async (req, reply) => {
     const sso = ssoSettings.getRuntime();
     if (!sso.configured || !sso.tenantId || !sso.clientId) {
       throw new HttpError(503, "SSO Microsoft non configuré (configure-le dans Administration > Utilisateurs & Droits)");
@@ -117,7 +129,7 @@ export async function authRoutes(
     return reply.redirect(url);
   });
 
-  app.get("/api/auth/microsoft/callback", async (req, reply) => {
+  app.get("/api/auth/microsoft/callback", { preHandler: callbackRateLimit }, async (req, reply) => {
     const sso = ssoSettings.getRuntime();
     const q = z
       .object({
@@ -128,7 +140,7 @@ export async function authRoutes(
       })
       .parse(req.query);
 
-    const failRedirect = (msg: string) => {
+    const failRedirect = (code: AuthErrorCode, auditMsg: string) => {
       audit?.record({
         actorEmail: null,
         actorName: "Inconnu (SSO)",
@@ -137,30 +149,30 @@ export async function authRoutes(
         ip: req.ip ?? null,
         category: "auth",
         action: "auth.login.failed",
-        summary: `Échec connexion SSO Microsoft : ${msg.slice(0, 180)}`,
+        summary: `Échec connexion SSO Microsoft (${code}) : ${auditMsg.slice(0, 160)}`,
         status: "error",
       });
       reply.header("Set-Cookie", serializeCookie(OAUTH_STATE_COOKIE, "", 0, isProduction));
-      return reply.redirect(`/login?auth_error=${encodeURIComponent(msg)}`);
+      return reply.redirect(`/login?auth_error=${code}`);
     };
 
     if (q.error) {
-      return failRedirect(q.error_description ?? q.error);
+      return failRedirect("oauth_denied", q.error_description ?? q.error);
     }
     if (!sso.configured || !sso.tenantId || !sso.clientId || !sso.clientSecret) {
-      return failRedirect("SSO Microsoft non configuré");
+      return failRedirect("sso_unconfigured", "SSO Microsoft non configuré");
     }
 
     const cookies = parseCookies(req.headers.cookie);
     const cookieState = verifyStateCookie(cookies[OAUTH_STATE_COOKIE], secretKey);
     if (!q.code || !q.state || !cookieState || cookieState !== q.state) {
-      return failRedirect("État OAuth2 invalide ou expiré");
+      return failRedirect("invalid_state", "État OAuth2 invalide ou expiré");
     }
 
     const entry = pending.get(q.state);
     pending.delete(q.state);
     if (!entry || Date.now() - entry.createdAt > PENDING_TTL_MS) {
-      return failRedirect("Session d'authentification expirée, merci de réessayer");
+      return failRedirect("session_expired", "Session d'authentification expirée, merci de réessayer");
     }
 
     try {
@@ -216,11 +228,13 @@ export async function authRoutes(
       return reply.redirect(entry.returnTo);
     } catch (e) {
       app.log.warn({ err: e }, "Échec du callback SSO Microsoft");
-      return failRedirect(e instanceof Error ? e.message : "Échec de connexion Microsoft");
+      const rawMsg = e instanceof Error ? e.message : "Échec de connexion Microsoft";
+      const code: AuthErrorCode = e instanceof HttpError && e.statusCode === 403 ? "account_disabled" : "auth_failed";
+      return failRedirect(code, rawMsg);
     }
   });
 
-  app.post("/api/auth/demo-login", async (req, reply) => {
+  app.post("/api/auth/demo-login", { preHandler: demoRateLimit }, async (req, reply) => {
     if (!ssoSettings.getRuntime().demoLoginEnabled) {
       throw new HttpError(404, "Connexion démo désactivée");
     }

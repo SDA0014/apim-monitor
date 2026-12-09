@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { decrypt, encrypt } from "./crypto.js";
 import { HttpError } from "./errors.js";
+import { isForbiddenMultiTenant } from "./oidc.js";
 
 export type SsoEnvFallback = {
   enabled: boolean;
@@ -151,6 +152,12 @@ export class SsoSettingsRepo {
   save(input: SsoSettingsInput): SsoSettingsDto {
     const existing = this.readRow();
     const tenantId = optStr(input.tenantId);
+    if (tenantId && isForbiddenMultiTenant(tenantId)) {
+      throw new HttpError(
+        400,
+        "Utilise le Tenant ID (GUID) de ton organisation Azure Entra ID : 'common', 'organizations' et 'consumers' ouvriraient l'accès à des comptes externes.",
+      );
+    }
     const clientId = optStr(input.clientId);
     const redirectUri = optStr(input.redirectUri);
     const adminGroup = optStr(input.adminGroup);
@@ -216,12 +223,18 @@ export class SsoSettingsRepo {
   async testDiscovery(tenantOverride?: string | null, fetchImpl?: typeof fetch): Promise<SsoTestResult> {
     const tid = optStr(tenantOverride) ?? this.getRuntime().tenantId;
     if (!tid) {
-      return { ok: false, message: "Renseigne d'abord un Tenant ID Entra ID (ex. common ou un GUID)" };
+      return { ok: false, message: "Renseigne d'abord le Tenant ID (GUID) de ton organisation Entra ID" };
+    }
+    if (isForbiddenMultiTenant(tid)) {
+      return {
+        ok: false,
+        message: "Les valeurs multi-tenants (common, organizations, consumers) sont refusées : utilise le GUID de ton tenant Entra ID.",
+      };
     }
     const fetchFn = fetchImpl ?? fetch;
     const url = `https://login.microsoftonline.com/${encodeURIComponent(tid)}/v2.0/.well-known/openid-configuration`;
     try {
-      const res = await fetchFn(url);
+      const res = await fetchFn(url, { redirect: "error", signal: AbortSignal.timeout(10_000) });
       const data = (await res.json().catch(() => null)) as {
         issuer?: string;
         authorization_endpoint?: string;

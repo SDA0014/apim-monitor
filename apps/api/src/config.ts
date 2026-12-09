@@ -12,6 +12,14 @@ const schema = z.object({
   ADMIN_TOKEN: z.string().min(16, "ADMIN_TOKEN: 16 caractères minimum").optional(),
   // ID de groupe ou rôle Entra ID donnant le rôle Administrateur (via Azure Easy Auth ou OIDC).
   ENTRA_ADMIN_GROUP: z.string().optional(),
+  // Faire confiance aux en-têtes d'identité injectés par un proxy / Azure Easy Auth (x-ms-client-principal, x-auth-user).
+  // Laisser à false sauf si un reverse proxy garantit leur suppression côté client.
+  TRUST_PROXY_AUTH: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  // Faire confiance aux en-têtes X-Forwarded-For / X-Forwarded-Proto (défaut: true en production).
+  TRUST_PROXY: z
+    .enum(["true", "false"])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === "true")),
   // SSO Microsoft Entra ID (OIDC Authorization Code + PKCE).
   ENTRA_TENANT_ID: z.string().trim().min(1).optional(),
   ENTRA_CLIENT_ID: z.string().trim().min(1).optional(),
@@ -52,6 +60,9 @@ const schema = z.object({
 
 export const config = schema.parse(process.env);
 export const isProduction = config.NODE_ENV === "production";
+// 1 saut (ingress Azure Container Apps ou Nginx) afin d'empêcher l'usurpation de X-Forwarded-For côté client.
+export const trustProxy: false | ((address: string, hop: number) => boolean) =
+  (config.TRUST_PROXY ?? isProduction) ? (_address: string, hop: number) => hop < 1 : false;
 export const isMicrosoftSsoConfigured = Boolean(
   config.ENTRA_TENANT_ID && config.ENTRA_CLIENT_ID && config.ENTRA_CLIENT_SECRET,
 );
