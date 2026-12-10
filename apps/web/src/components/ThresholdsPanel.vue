@@ -131,35 +131,35 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
         </span>
       </div>
 
-      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Taux 5xx « Dégradée » (%)
+      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          5xx Dégradée (%)
           <input v-model.number="form.degradedPct" type="number" step="0.1" min="0.1" max="99" required :class="field" />
-          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 2 %</span>
+          <span class="mt-1 block text-[11px] font-normal text-slate-400">Défaut : 2 %</span>
         </label>
 
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Taux 5xx « En panne » (%)
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          5xx En panne (%)
           <input v-model.number="form.downPct" type="number" step="0.1" min="0.5" max="100" required :class="field" />
-          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 10 %</span>
+          <span class="mt-1 block text-[11px] font-normal text-slate-400">Défaut : 10 %</span>
         </label>
 
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Latence p95 « Dégradée » (ms)
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Latence p95 (ms)
           <input v-model.number="form.degradedP95Ms" type="number" step="50" min="50" max="60000" required :class="field" />
-          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 800 ms</span>
+          <span class="mt-1 block text-[11px] font-normal text-slate-400">Défaut : 800 ms</span>
         </label>
 
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Chute de trafic vs veille (%)
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Chute trafic (%)
           <input v-model.number="form.trafficDropPct" type="number" step="1" min="1" max="99" required :class="field" />
-          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Alerte si trafic &lt; X % de la veille (défaut : 20 %)</span>
+          <span class="mt-1 block text-[11px] font-normal text-slate-400">Si &lt; X % veille (déf. 20 %)</span>
         </label>
 
-        <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Objectif SLO disponibilité (%)
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Objectif SLO (%)
           <input v-model.number="form.sloPct" type="number" step="0.01" min="80" max="99.999" required :class="field" />
-          <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Défaut : 99,9 %</span>
+          <span class="mt-1 block text-[11px] font-normal text-slate-400">Défaut : 99,9 %</span>
         </label>
       </div>
 

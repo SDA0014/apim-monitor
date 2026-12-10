@@ -6,10 +6,18 @@ const model = defineModel<Range>({ required: true });
 </script>
 
 <template>
+  <select
+    v-model="model"
+    aria-label="Période d'analyse"
+    class="h-7 rounded-md border border-slate-200 bg-slate-100 px-1.5 text-xs font-medium text-slate-700 focus:outline-none sm:hidden dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+  >
+    <option v-for="r in VALID_RANGES" :key="r" :value="r">{{ r }}</option>
+  </select>
+
   <div
     role="group"
     aria-label="Période d'analyse"
-    class="inline-flex h-7 items-center rounded-lg bg-slate-100 p-0.5 text-xs font-medium dark:bg-slate-800/90"
+    class="hidden h-7 items-center rounded-lg bg-slate-100 p-0.5 text-xs font-medium sm:inline-flex dark:bg-slate-800/90"
   >
     <button
       v-for="r in VALID_RANGES"

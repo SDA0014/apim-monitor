@@ -69,7 +69,7 @@ const codeBadge = (code: number) =>
       Aucune requête trouvée avec le CorrelationId <code class="font-mono text-xs">{{ correlationId }}</code> sur les 7 derniers jours.
     </div>
 
-    <div v-else-if="q.data.value?.request" class="space-y-6">
+    <div v-else-if="q.data.value?.request" class="space-y-5">
       <div class="flex flex-wrap items-center gap-2">
         <span class="rounded-md px-2 py-0.5 font-mono text-xs font-semibold" :class="codeBadge(q.data.value.request.responseCode)">
           APIM {{ q.data.value.request.responseCode }}
@@ -90,9 +90,19 @@ const codeBadge = (code: number) =>
         >
           IP {{ q.data.value.request.callerIp }}
         </span>
-        <span class="ml-auto text-xs tabular-nums text-slate-500 dark:text-slate-400">
-          {{ fmtTime(q.data.value.request.time) }}
-        </span>
+        <div class="ml-auto flex items-center gap-2">
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            @click="copyId"
+          >
+            <Icon :name="copied ? 'check' : 'copy'" class="h-3 w-3" />
+            {{ copied ? "Copié" : "Copier ID" }}
+          </button>
+          <span class="text-xs tabular-nums text-slate-500 dark:text-slate-400">
+            {{ fmtTime(q.data.value.request.time) }}
+          </span>
+        </div>
       </div>
 
       <div class="grid grid-cols-3 gap-3">
@@ -108,18 +118,6 @@ const codeBadge = (code: number) =>
           <div class="text-xs text-slate-500 dark:text-slate-400">Backend</div>
           <div class="mt-0.5 text-lg font-semibold tabular-nums text-sky-600 dark:text-sky-400">{{ q.data.value.request.backendTimeMs }} ms</div>
         </div>
-      </div>
-
-      <div class="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
-        <span class="truncate font-mono text-slate-600 dark:text-slate-300">{{ correlationId }}</span>
-        <button
-          type="button"
-          class="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          @click="copyId"
-        >
-          <Icon :name="copied ? 'check' : 'copy'" class="h-3.5 w-3.5" />
-          {{ copied ? "Copié" : "Copier ID" }}
-        </button>
       </div>
 
       <div

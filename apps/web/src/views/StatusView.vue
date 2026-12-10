@@ -9,9 +9,9 @@ import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
 import { reasonLabel } from "../lib/health";
-import { livePaused } from "../lib/shell";
+import { livePaused, tvFullscreen } from "../lib/shell";
 
-const isFullscreen = ref(false);
+const isFullscreen = tvFullscreen;
 
 const q = useQuery({
   queryKey: ["status-page", connectionId],
@@ -63,7 +63,10 @@ function onFsChange() {
   isFullscreen.value = Boolean(document.fullscreenElement);
 }
 onMounted(() => document.addEventListener("fullscreenchange", onFsChange));
-onBeforeUnmount(() => document.removeEventListener("fullscreenchange", onFsChange));
+onBeforeUnmount(() => {
+  document.removeEventListener("fullscreenchange", onFsChange);
+  isFullscreen.value = false;
+});
 
 const dayBarColor = (s: "ok" | "degraded" | "down" | "no_data") => {
   if (s === "down") return "bg-red-500 hover:bg-red-600";
@@ -137,8 +140,12 @@ const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(
     </section>
 
     <!-- Liste des services avec frise 7 jours -->
-    <section class="card-surface divide-y divide-slate-100 dark:divide-slate-800">
-      <div v-for="a in q.data.value.apis" :key="a.apiId" class="p-5">
+    <section class="card-surface overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
+      <div class="flex items-center justify-between bg-slate-50/70 px-5 py-2 text-[11px] font-medium text-slate-500 dark:bg-slate-950/40 dark:text-slate-400">
+        <span>Services supervisés ({{ q.data.value.apis.length }})</span>
+        <span>Il y a 7 jours → Aujourd'hui</span>
+      </div>
+      <div v-for="a in q.data.value.apis" :key="a.apiId" class="px-5 py-3.5">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-2.5">
             <RouterLink :to="{ name: 'api', params: { apiId: a.apiId } }" class="font-mono text-sm font-semibold text-slate-900 hover:text-sky-600 dark:text-white dark:hover:text-sky-400">
@@ -159,19 +166,15 @@ const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(
         </div>
 
         <!-- Barres de statut 7 jours -->
-        <div class="mt-3 grid grid-cols-7 gap-1.5" role="list" :aria-label="`Historique 7 jours pour ${a.apiId}`">
+        <div class="mt-2.5 grid grid-cols-7 gap-1.5" role="list" :aria-label="`Historique 7 jours pour ${a.apiId}`">
           <div
             v-for="d in a.days"
             :key="d.date"
             role="listitem"
-            class="group relative h-7 rounded-md transition-colors"
+            class="group relative h-5 rounded-md transition-colors"
             :class="dayBarColor(d.status)"
             :title="`${fmtDay(d.date)} · ${(d.availability * 100).toFixed(2)} % (${d.requests.toLocaleString('fr-FR')} req, ${d.errors} 5xx)`"
           />
-        </div>
-        <div class="mt-1.5 flex justify-between text-[11px] text-slate-400 dark:text-slate-500">
-          <span>Il y a 7 jours</span>
-          <span>Aujourd'hui</span>
         </div>
       </div>
     </section>

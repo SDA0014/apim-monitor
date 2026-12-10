@@ -26,7 +26,7 @@ const RANGE_MINUTES: Record<Range, number> = { "1h": 60, "6h": 360, "24h": 1440,
 
 const q = useRouteQuery("q", "");
 const healthFilter = useRouteQuery<"all" | Health>("health", "all", ["all", "down", "degraded", "ok", "unknown"]);
-const KEYS = ["apiId", "health", "availability", "requests", "errors4xx", "errors", "errorRate", "p95Ms"] as const;
+const KEYS = ["apiId", "health", "availability", "requests", "errors4xx", "errors", "p95Ms"] as const;
 const { state: sort, toggle } = useSort(KEYS, "health", "asc");
 
 const hasConn = computed(() => Boolean(connectionId.value));
@@ -128,6 +128,11 @@ function exportCsv() {
 
 const attention = computed(() => all.value.filter((a) => a.health === "down" || a.health === "degraded").sort((a, b) => SEV[a.health] - SEV[b.health]));
 const recentChanges = computed(() => (changesQ.data.value?.events ?? []).slice(0, 6));
+const topConsumer = computed(() => {
+  const list = consumersQ.data.value ?? [];
+  return [...list].sort((a, b) => b.requests - a.requests)[0] ?? null;
+});
+const total429 = computed(() => (consumersQ.data.value ?? []).reduce((acc, c) => acc + c.errors429, 0));
 const hhmm = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const fmt = (n: number) => n.toLocaleString("fr-FR");
 const fmtDelta = (d: number | null) => {
@@ -145,7 +150,7 @@ const fmtDelta = (d: number | null) => {
         Supervision consolidée APIM & Function Apps — Objectif SLO {{ (sloTarget * 100).toFixed(2) }} %
       </p>
     </div>
-    <div class="flex items-center gap-2">
+    <div v-if="connectionId" class="flex items-center gap-2">
       <RouterLink
         to="/explorer?status=errors"
         class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -243,15 +248,14 @@ const fmtDelta = (d: number | null) => {
             <SortHeader label="Dispo." right :active="sort.key === 'availability'" :dir="sort.dir" @sort="toggle('availability', 'asc')" />
             <SortHeader label="Requêtes" right :active="sort.key === 'requests'" :dir="sort.dir" @sort="toggle('requests')" />
             <SortHeader label="4xx" right :active="sort.key === 'errors4xx'" :dir="sort.dir" @sort="toggle('errors4xx')" />
-            <SortHeader label="5xx" right :active="sort.key === 'errors'" :dir="sort.dir" @sort="toggle('errors')" />
-            <SortHeader label="Taux 5xx" right :active="sort.key === 'errorRate'" :dir="sort.dir" @sort="toggle('errorRate')" />
+            <SortHeader label="5xx (Taux)" right :active="sort.key === 'errors'" :dir="sort.dir" @sort="toggle('errors')" />
             <SortHeader label="p95 (Total / Back)" right :active="sort.key === 'p95Ms'" :dir="sort.dir" @sort="toggle('p95Ms')" />
             <th scope="col" class="px-3 py-2.5 text-right font-medium"><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
           <tr v-for="a in rows" :key="a.apiId" class="group transition-colors hover:bg-slate-50/90 dark:hover:bg-slate-800/40">
-            <td class="px-4 py-2.5 font-medium">
+            <td class="whitespace-nowrap px-4 py-2.5 font-medium">
               <RouterLink :to="{ name: 'api', params: { apiId: a.apiId } }" class="font-mono text-xs font-semibold text-sky-700 hover:underline dark:text-sky-400">
                 {{ a.apiId }}
               </RouterLink>
@@ -291,20 +295,22 @@ const fmtDelta = (d: number | null) => {
               </span>
             </td>
             <td class="whitespace-nowrap px-4 py-2.5 text-right tabular-nums text-slate-600 dark:text-slate-400">{{ fmt(a.errors4xx) }}</td>
-            <td class="whitespace-nowrap px-4 py-2.5 text-right tabular-nums" :class="a.errors ? 'font-semibold text-red-600 dark:text-red-400' : 'text-slate-600 dark:text-slate-400'">
-              {{ fmt(a.errors) }}
-            </td>
-            <td class="whitespace-nowrap px-4 py-2.5 text-right tabular-nums" :class="a.errorRate > 0.02 ? 'font-semibold text-red-600 dark:text-red-400' : ''">
-              {{ (a.errorRate * 100).toFixed(2) }} %
+            <td class="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">
+              <span :class="a.errors ? 'font-semibold text-red-600 dark:text-red-400' : 'text-slate-600 dark:text-slate-400'">
+                {{ fmt(a.errors) }}
+              </span>
+              <span class="ml-1 text-xs" :class="a.errorRate > 0.02 ? 'font-medium text-red-600 dark:text-red-400' : 'text-slate-400 dark:text-slate-500'">
+                ({{ (a.errorRate * 100).toFixed(2) }} %)
+              </span>
             </td>
             <td class="whitespace-nowrap px-4 py-2.5 text-right tabular-nums">
               <span class="font-medium">{{ a.p95Ms }} ms</span>
               <span class="ml-1 text-xs text-slate-400 dark:text-slate-500">/ {{ a.backendP95Ms }}</span>
             </td>
-            <td class="px-3 py-2.5 text-right">
+            <td class="whitespace-nowrap px-3 py-2.5 text-right">
               <RouterLink
                 :to="{ path: '/explorer', query: { api: a.apiId, status: a.errors || a.errors4xx ? 'errors' : 'all', range } }"
-                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-500 opacity-70 transition-all hover:bg-slate-200/70 hover:text-slate-900 group-hover:opacity-100 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-white"
+                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                 :title="`Ouvrir ${a.apiId} dans l'Explorateur`"
               >
                 Logs
@@ -313,7 +319,7 @@ const fmtDelta = (d: number | null) => {
             </td>
           </tr>
           <tr v-if="!rows.length">
-            <td colspan="10" class="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
+            <td colspan="9" class="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
               Aucune API ne correspond aux filtres.
               <button v-if="filtersActive" type="button" class="ml-1 font-medium text-sky-700 hover:underline dark:text-sky-400" @click="resetFilters">
                 Réinitialiser
@@ -324,76 +330,69 @@ const fmtDelta = (d: number | null) => {
       </table>
     </div>
 
-    <!-- Section inférieure : À traiter maintenant + Changements 24h -->
+    <!-- Section inférieure : Règles & Incidents + Changements 24h -->
     <div class="mt-6 grid gap-4 lg:grid-cols-2">
-      <section class="card-surface p-5" aria-labelledby="ov-inc">
-        <div class="mb-3 flex items-center justify-between">
-          <h2 id="ov-inc" class="text-sm font-semibold text-slate-900 dark:text-white">À traiter maintenant</h2>
+      <section class="card-surface min-w-0 p-5" aria-labelledby="ov-inc">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 id="ov-inc" class="text-sm font-semibold text-slate-900 dark:text-white">Alertes &amp; Règles actives</h2>
           <RouterLink to="/incidents" class="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">
             Historique des incidents →
           </RouterLink>
         </div>
 
         <div v-if="!attention.length && !triggeredRules.length" class="flex items-center gap-2 rounded-lg bg-emerald-50/70 px-3.5 py-3 text-sm text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
-          <Icon name="check" class="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+          <Icon name="check" class="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
           Toutes les API sont opérationnelles dans les seuils définis.
         </div>
 
-        <ul v-if="attention.length" class="space-y-2.5 text-sm">
-          <li
-            v-for="a in attention"
-            :key="a.apiId"
-            class="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5"
-            :class="
-              a.health === 'down'
-                ? 'border-red-200 bg-red-50/50 dark:border-red-900/60 dark:bg-red-950/30'
-                : 'border-amber-200 bg-amber-50/50 dark:border-amber-900/60 dark:bg-amber-950/25'
-            "
+        <div v-else class="space-y-3">
+          <div
+            v-if="attention.length"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2.5 text-xs"
+            :class="count('down') ? 'border-red-200 bg-red-50/50 dark:border-red-900/60 dark:bg-red-950/30' : 'border-amber-200 bg-amber-50/50 dark:border-amber-900/60 dark:bg-amber-950/25'"
           >
-            <div class="flex items-center gap-2.5">
-              <span class="h-2.5 w-2.5 shrink-0 rounded-full" :class="a.health === 'down' ? 'bg-red-500' : 'bg-amber-500'" aria-hidden="true" />
-              <div>
-                <RouterLink :to="{ name: 'api', params: { apiId: a.apiId } }" class="font-mono text-xs font-semibold text-slate-900 hover:underline dark:text-white">
-                  {{ a.apiId }}
-                </RouterLink>
-                <p class="text-xs text-slate-600 dark:text-slate-400">
-                  {{ a.health === "down" ? "En panne" : "Dégradée" }}
-                  <template v-if="a.healthReason"> · {{ reasonLabel(a.healthReason) }}</template>
-                  <template v-if="a.failingOperations?.length">
-                    — <code class="font-mono font-semibold">{{ a.failingOperations[0]!.operation }}</code>
-                    ({{ (a.failingOperations[0]!.errorRate * 100).toFixed(1) }} %)
-                  </template>
-                </p>
-              </div>
-            </div>
-            <div class="flex items-center gap-3 text-xs">
-              <span class="tabular-nums font-medium text-slate-700 dark:text-slate-300">{{ (a.errorRate * 100).toFixed(1) }} % 5xx</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="h-2 w-2 shrink-0 rounded-full" :class="count('down') ? 'bg-red-500' : 'bg-amber-500'" aria-hidden="true" />
+              <span class="font-medium text-slate-800 dark:text-slate-200">
+                {{ attention.length }} API en anomalie :
+              </span>
               <RouterLink
-                :to="{ path: '/explorer', query: { api: a.apiId, status: 'errors', range } }"
-                class="rounded-md bg-white px-2.5 py-1 font-medium text-slate-700 shadow-xs ring-1 ring-slate-200 hover:bg-slate-50 dark:bg-slate-800 dark:text-slate-200 dark:ring-slate-700"
+                v-for="(a, idx) in attention"
+                :key="a.apiId"
+                :to="{ name: 'api', params: { apiId: a.apiId } }"
+                class="font-mono font-semibold underline decoration-slate-400/60 underline-offset-2 hover:text-sky-700 dark:hover:text-sky-300"
               >
-                Diagnostiquer
+                {{ a.apiId }}<template v-if="idx < attention.length - 1">,</template>
               </RouterLink>
             </div>
-          </li>
-        </ul>
-
-        <div v-if="triggeredRules.length" class="mt-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/50">
-          <div class="mb-1.5 flex items-center justify-between text-xs">
-            <span class="font-semibold text-slate-800 dark:text-slate-200">Règles personnalisées déclenchées ({{ triggeredRules.length }})</span>
-            <RouterLink to="/admin?tab=rules" class="font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer →</RouterLink>
+            <RouterLink
+              :to="{ path: '/explorer', query: { status: 'errors', range } }"
+              class="font-medium text-sky-700 hover:underline dark:text-sky-400"
+            >
+              Erreurs →
+            </RouterLink>
           </div>
-          <ul class="space-y-1 text-xs">
-            <li v-for="r in triggeredRules.slice(0, 4)" :key="r.id" class="flex items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
-              <span class="truncate font-medium">• {{ r.name }}</span>
-              <span class="shrink-0 tabular-nums text-slate-500 dark:text-slate-400">{{ r.lastEval?.summary }}</span>
-            </li>
-          </ul>
+
+          <div v-if="triggeredRules.length" class="rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+            <div class="mb-1.5 flex items-center justify-between text-xs">
+              <span class="font-semibold text-slate-800 dark:text-slate-200">Règles déclenchées ({{ triggeredRules.length }})</span>
+              <RouterLink to="/admin?tab=rules" class="font-medium text-sky-700 hover:underline dark:text-sky-400">Gérer →</RouterLink>
+            </div>
+            <ul class="space-y-1.5 text-xs">
+              <li v-for="r in triggeredRules.slice(0, 4)" :key="r.id" class="flex flex-wrap items-center justify-between gap-2 text-slate-600 dark:text-slate-300">
+                <span class="truncate font-medium">• {{ r.name }}</span>
+                <span class="shrink-0 tabular-nums text-slate-500 dark:text-slate-400">{{ r.lastEval?.summary }}</span>
+              </li>
+            </ul>
+          </div>
+          <p v-else class="text-xs text-slate-500 dark:text-slate-400">
+            Aucune règle personnalisée déclenchée sur la période.
+          </p>
         </div>
       </section>
 
-      <section class="card-surface p-5" aria-labelledby="ov-chg">
-        <div class="mb-3 flex items-center justify-between">
+      <section class="card-surface min-w-0 p-5" aria-labelledby="ov-chg">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 id="ov-chg" class="text-sm font-semibold text-slate-900 dark:text-white">Changements des dernières 24 h</h2>
           <RouterLink to="/changes" class="text-xs font-medium text-sky-700 hover:underline dark:text-sky-400">
             Tous les changements →
@@ -409,7 +408,7 @@ const fmtDelta = (d: number | null) => {
         <ul v-else class="divide-y divide-slate-100 text-sm dark:divide-slate-800">
           <li v-for="c in recentChanges" :key="c.id" class="flex items-center justify-between gap-3 py-2">
             <div class="flex min-w-0 items-center gap-2.5">
-              <span class="inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium" :class="CHANGE_BADGE_CLASS[c.kind]">
+              <span class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[11px] font-medium" :class="CHANGE_BADGE_CLASS[c.kind]">
                 <Icon :name="CHANGE_ICON_NAME[c.kind]" class="h-3 w-3" />
                 {{ CHANGE_LABEL[c.kind] }}
               </span>
@@ -424,15 +423,30 @@ const fmtDelta = (d: number | null) => {
       </section>
     </div>
 
-    <!-- Top consommateurs / Subscriptions APIM -->
-    <section v-if="consumersQ.data.value?.length" class="mt-6 space-y-2.5" aria-labelledby="ov-consumers">
-      <div class="flex items-center justify-between">
-        <h2 id="ov-consumers" class="text-sm font-semibold text-slate-900 dark:text-white">
-          Top consommateurs / Subscriptions APIM ({{ range }})
-        </h2>
-        <span class="text-xs text-slate-500 dark:text-slate-400">Trafic, 429 &amp; erreurs par clé d'abonnement</span>
+    <!-- Top consommateurs / Subscriptions APIM (repliable pour alléger la vue principale) -->
+    <details v-if="consumersQ.data.value?.length" class="card-surface mt-6 group">
+      <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-5 py-3.5 text-sm">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <Icon name="chevron" class="h-4 w-4 text-slate-400 transition-transform group-open:rotate-90" />
+          <span class="font-semibold text-slate-900 dark:text-white">
+            Top consommateurs / Subscriptions APIM ({{ range }})
+          </span>
+          <span class="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            {{ consumersQ.data.value.length }} actifs
+          </span>
+          <span v-if="topConsumer" class="hidden text-xs text-slate-500 sm:inline dark:text-slate-400">
+            #1 <strong class="font-mono text-slate-700 dark:text-slate-200">{{ topConsumer.subscription }}</strong> ({{ Math.round(topConsumer.share * 100) }} %)
+          </span>
+          <span v-if="total429 > 0" class="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:bg-amber-950/70 dark:text-amber-300">
+            {{ fmt(total429) }} × 429
+          </span>
+        </div>
+        <span class="text-xs text-slate-400 group-open:hidden">Afficher le détail</span>
+        <span class="hidden text-xs text-slate-400 group-open:inline">Masquer</span>
+      </summary>
+      <div class="border-t border-slate-100 px-5 pb-4 pt-2 dark:border-slate-800">
+        <ConsumersTable :consumers="consumersQ.data.value" :loading="consumersQ.isPending.value" compact />
       </div>
-      <ConsumersTable :consumers="consumersQ.data.value" :loading="consumersQ.isPending.value" compact />
-    </section>
+    </details>
   </template>
 </template>

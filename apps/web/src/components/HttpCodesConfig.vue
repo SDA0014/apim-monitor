@@ -114,8 +114,8 @@ const chipCls = (active: boolean, tone: "danger" | "neutral") => {
 </script>
 
 <template>
-  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
-    <div class="grid gap-4 lg:grid-cols-2">
+  <div class="border-t border-slate-200/80 pt-4 dark:border-slate-800">
+    <div class="grid gap-5 lg:grid-cols-2">
       <!-- Codes comptés comme erreurs (santé / disponibilité / alertes) -->
       <div>
         <div class="flex items-center justify-between gap-2">
@@ -147,12 +147,12 @@ const chipCls = (active: boolean, tone: "danger" | "neutral") => {
             {{ tok }} ×
           </button>
         </div>
-        <div v-if="!disabled" class="mt-2 flex items-center gap-1.5">
+        <div v-if="!disabled" class="mt-2 flex flex-wrap items-center gap-1.5">
           <input
             v-model="customErrorInput"
             type="text"
-            placeholder="Autre code (ex. 502 ou 4xx)"
-            class="input-surface h-7 w-48 px-2 font-mono text-xs"
+            placeholder="Ex. 502 ou 4xx"
+            class="input-surface h-7 min-w-[160px] flex-1 max-w-xs px-2 font-mono text-xs"
             @keydown.enter.prevent="addCustomError"
           />
           <button
@@ -196,14 +196,14 @@ const chipCls = (active: boolean, tone: "danger" | "neutral") => {
             {{ code }} ×
           </button>
         </div>
-        <div v-if="!disabled" class="mt-2 flex items-center gap-1.5">
+        <div v-if="!disabled" class="mt-2 flex flex-wrap items-center gap-1.5">
           <input
             v-model="customIgnoredInput"
             type="number"
             min="100"
             max="599"
-            placeholder="Code à ignorer (ex. 409)"
-            class="input-surface h-7 w-48 px-2 font-mono text-xs"
+            placeholder="Ex. 409"
+            class="input-surface h-7 min-w-[140px] flex-1 max-w-xs px-2 font-mono text-xs"
             @keydown.enter.prevent="addCustomIgnored"
           />
           <button

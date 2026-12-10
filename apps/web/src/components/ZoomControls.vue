@@ -10,12 +10,16 @@ const btn =
 </script>
 
 <template>
-  <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-    <span class="hidden sm:inline">Molette : zoom · Glisser : déplacer · Double-clic : réinitialiser</span>
-    <div class="ml-auto flex gap-1" role="group" aria-label="Zoom du graphique">
+  <div class="flex items-center justify-end gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+    <div
+      class="flex gap-1"
+      role="group"
+      aria-label="Zoom du graphique"
+      title="Molette : zoom · Glisser : déplacer · Double-clic : réinitialiser"
+    >
       <button type="button" :class="btn" aria-label="Dézoomer" :disabled="atFull" @click="emit('change', zoomed(zoom, 1.6))">−</button>
       <button type="button" :class="btn" aria-label="Zoomer" @click="emit('change', zoomed(zoom, 1 / 1.6))">+</button>
-      <button type="button" :class="btn" :disabled="atFull" @click="emit('change', { ...FULL })">Tout afficher</button>
+      <button v-if="!atFull" type="button" :class="btn" @click="emit('change', { ...FULL })">Tout afficher</button>
     </div>
   </div>
 </template>

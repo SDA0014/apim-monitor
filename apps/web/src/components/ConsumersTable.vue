@@ -75,7 +75,7 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
       </div>
     </div>
 
-    <div class="card-surface p-4 sm:p-5">
+    <div :class="compact ? '' : 'card-surface p-4 sm:p-5'">
       <div v-if="!compact" class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <SearchBox v-model="q" label="Filtrer les consommateurs" placeholder="Subscription, produit ou IP…" />
         <div class="flex items-center gap-2 text-xs">
@@ -96,24 +96,24 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
       </p>
 
       <div v-else class="overflow-x-auto">
-        <table class="w-full min-w-[680px] text-xs">
+        <table class="w-full min-w-[720px] text-xs">
           <thead class="border-b border-slate-200 text-left text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <tr>
-              <th class="py-2 font-medium">Subscription / Consommateur</th>
-              <th class="py-2 font-medium">Produit APIM</th>
-              <th class="py-2 text-right font-medium">Requêtes (% part)</th>
-              <th class="py-2 text-right font-medium">429</th>
-              <th class="py-2 text-right font-medium">401 / 403</th>
-              <th class="py-2 text-right font-medium">Erreurs</th>
-              <th class="py-2 text-right font-medium">p95</th>
-              <th class="py-2 text-right font-medium">IPs appelantes</th>
+              <th class="whitespace-nowrap py-2 pr-3 font-medium">Subscription / Consommateur</th>
+              <th class="whitespace-nowrap px-3 py-2 font-medium">Produit APIM</th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">Requêtes (% part)</th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">429</th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">401 / 403</th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">Erreurs</th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">p95</th>
+              <th class="whitespace-nowrap py-2 pl-3 text-right font-medium">IPs appelantes</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
             <tr v-for="c in rows" :key="c.subscription" class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-              <td class="py-2.5 font-mono font-semibold text-slate-900 dark:text-white">{{ c.subscription }}</td>
-              <td class="py-2.5 text-slate-600 dark:text-slate-300">{{ c.product ?? "—" }}</td>
-              <td class="py-2.5 text-right tabular-nums">
+              <td class="whitespace-nowrap py-2.5 pr-3 font-mono font-semibold text-slate-900 dark:text-white">{{ c.subscription }}</td>
+              <td class="whitespace-nowrap px-3 py-2.5 text-slate-600 dark:text-slate-300">{{ c.product ?? "—" }}</td>
+              <td class="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
                 <div class="inline-flex items-center justify-end gap-2">
                   <div class="hidden h-1.5 w-16 overflow-hidden rounded-full bg-slate-100 sm:block dark:bg-slate-800">
                     <div class="h-full rounded-full bg-sky-500" :style="{ width: `${Math.max(3, c.share * 100)}%` }" />
@@ -122,7 +122,7 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
                   <span class="w-11 text-slate-400">({{ (c.share * 100).toFixed(1) }}%)</span>
                 </div>
               </td>
-              <td class="py-2.5 text-right tabular-nums">
+              <td class="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
                 <span
                   v-if="c.errors429 > 0"
                   class="rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-950/70 dark:text-amber-300"
@@ -131,7 +131,7 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
                 </span>
                 <span v-else class="text-slate-400">0</span>
               </td>
-              <td class="py-2.5 text-right tabular-nums">
+              <td class="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
                 <span
                   v-if="c.errorsAuth > 0"
                   class="rounded bg-red-100 px-1.5 py-0.5 font-semibold text-red-700 dark:bg-red-950/70 dark:text-red-300"
@@ -140,13 +140,13 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
                 </span>
                 <span v-else class="text-slate-400">0</span>
               </td>
-              <td class="py-2.5 text-right tabular-nums">
+              <td class="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
                 <span :class="c.errorRate >= 0.02 ? 'font-semibold text-red-600 dark:text-red-400' : 'text-slate-700 dark:text-slate-300'">
                   {{ fmt(c.errors) }} ({{ (c.errorRate * 100).toFixed(2) }}%)
                 </span>
               </td>
-              <td class="py-2.5 text-right tabular-nums font-medium text-slate-800 dark:text-slate-200">{{ c.p95Ms }} ms</td>
-              <td class="py-2.5 text-right tabular-nums text-slate-500 dark:text-slate-400">
+              <td class="whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-medium text-slate-800 dark:text-slate-200">{{ c.p95Ms }} ms</td>
+              <td class="whitespace-nowrap py-2.5 pl-3 text-right tabular-nums text-slate-500 dark:text-slate-400">
                 <span>{{ c.distinctIps }}</span>
                 <span v-if="c.topIp" class="ml-1 font-mono text-[10px] text-slate-400">({{ c.topIp }})</span>
               </td>

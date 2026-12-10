@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { useQuery } from "@tanstack/vue-query";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { RouterLink } from "vue-router";
+import { RouterLink, useRoute } from "vue-router";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
 import { REASON_LABEL } from "../lib/health";
 import { livePaused, pageTitle } from "../lib/shell";
 import type { ApiSummary } from "../types";
 import Icon from "./layout/Icon.vue";
+
+const route = useRoute();
+const isOverview = computed(() => route.name === "overview");
 
 const { data } = useQuery({
   queryKey: ["overview", connectionId, "1h"],
@@ -54,7 +57,7 @@ watch(data, (list) => {
 
 <template>
   <div
-    v-if="down.length || degraded.length"
+    v-if="!isOverview && (down.length || degraded.length)"
     role="alert"
     class="border-b border-l-4"
     :class="

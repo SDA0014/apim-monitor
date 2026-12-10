@@ -175,6 +175,7 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
             { value: 'resolved', label: 'Résolus', count: count((i) => !!i.resolvedAt) },
           ]"
         />
+        <span class="hidden h-5 w-px bg-slate-200 sm:block dark:bg-slate-800" aria-hidden="true" />
         <FilterChips
           v-model="severity"
           label="Filtrer par gravité"

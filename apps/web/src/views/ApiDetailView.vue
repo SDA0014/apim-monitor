@@ -38,6 +38,7 @@ const showSplitLatency = ref(true);
 const compare = ref<"none" | CompareOffset>("none");
 const activeCorrelationId = ref<string | null>(null);
 const comparingChange = ref<ChangeEvent | null>(null);
+const diagCollapsed = ref(false);
 
 const refetchInterval = computed(() => (livePaused.value ? false : 30_000));
 const hasConn = computed(() => Boolean(connectionId.value));
@@ -158,53 +159,70 @@ function inspectOperationErrors(op: string) {
   </div>
 
   <template v-else-if="series.data.value">
-    <!-- Bandeau KPI de l'API -->
-    <div v-if="current" class="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-5">
-      <KpiCard
-        label="Disponibilité"
-        :value="`${(current.availability * 100).toFixed(2)} %`"
-        :tone="
-          current.availability >= (apiThresholdsQ.data.value?.sloTarget ?? 0.999)
-            ? 'good'
-            : current.availability >= (apiThresholdsQ.data.value?.sloTarget ?? 0.999) - 0.01
-              ? 'warn'
-              : 'danger'
-        "
-        :hint="`Erreurs 5xx : ${fmt(current.errors)}`"
-        icon="shield"
-      />
-      <KpiCard label="Requêtes" :value="fmt(current.requests)" tone="accent" :hint="`4xx : ${fmt(current.errors4xx)}`" icon="zap" />
-      <KpiCard
-        label="Taux d'erreur 5xx"
-        :value="`${(current.errorRate * 100).toFixed(2)} %`"
-        :tone="
-          current.errorRate >= (apiThresholdsQ.data.value?.downErrorRate ?? 0.1)
-            ? 'danger'
-            : current.errorRate >= (apiThresholdsQ.data.value?.degradedErrorRate ?? 0.02)
-              ? 'warn'
-              : 'neutral'
-        "
-        icon="alert"
-      />
-      <KpiCard
-        label="Latence p95 (p50 / p99)"
-        :value="`${current.p95Ms} ms`"
-        :tone="current.p95Ms >= (apiThresholdsQ.data.value?.degradedP95Ms ?? 800) ? 'warn' : 'neutral'"
-        :hint="`p50 ${current.p50Ms} ms · p99 ${current.p99Ms} ms`"
-        icon="clock"
-      />
-      <KpiCard
-        label="Répartition APIM / Back"
-        :value="`${current.backendP95Ms} ms`"
-        :hint="`Backend ${current.backendP95Ms} ms · APIM ${current.gatewayP95Ms} ms`"
-        icon="server"
-      />
+    <!-- Bandeau KPI compact (1 carte unifiée au lieu de 5 boîtes) -->
+    <div v-if="current" class="card-surface mb-4 grid grid-cols-2 divide-y divide-slate-100 sm:grid-cols-3 lg:grid-cols-5 lg:divide-x lg:divide-y-0 dark:divide-slate-800">
+      <div class="px-4 py-3">
+        <div class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Disponibilité</div>
+        <div
+          class="mt-0.5 text-xl font-semibold tabular-nums"
+          :class="
+            current.availability >= (apiThresholdsQ.data.value?.sloTarget ?? 0.999)
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : current.availability >= (apiThresholdsQ.data.value?.sloTarget ?? 0.999) - 0.01
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-red-600 dark:text-red-400'
+          "
+        >
+          {{ (current.availability * 100).toFixed(2) }} %
+        </div>
+        <div class="text-[11px] text-slate-400 dark:text-slate-500">5xx : {{ fmt(current.errors) }}</div>
+      </div>
+
+      <div class="px-4 py-3">
+        <div class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Requêtes</div>
+        <div class="mt-0.5 text-xl font-semibold tabular-nums text-sky-600 dark:text-sky-400">{{ fmt(current.requests) }}</div>
+        <div class="text-[11px] text-slate-400 dark:text-slate-500">4xx : {{ fmt(current.errors4xx) }}</div>
+      </div>
+
+      <div class="px-4 py-3">
+        <div class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Taux d'erreur 5xx</div>
+        <div
+          class="mt-0.5 text-xl font-semibold tabular-nums"
+          :class="
+            current.errorRate >= (apiThresholdsQ.data.value?.downErrorRate ?? 0.1)
+              ? 'text-red-600 dark:text-red-400'
+              : current.errorRate >= (apiThresholdsQ.data.value?.degradedErrorRate ?? 0.02)
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-slate-900 dark:text-white'
+          "
+        >
+          {{ (current.errorRate * 100).toFixed(2) }} %
+        </div>
+        <div class="text-[11px] text-slate-400 dark:text-slate-500">SLO : {{ ((apiThresholdsQ.data.value?.sloTarget ?? 0.999) * 100).toFixed(2) }} %</div>
+      </div>
+
+      <div class="px-4 py-3">
+        <div class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Latence p95</div>
+        <div
+          class="mt-0.5 text-xl font-semibold tabular-nums"
+          :class="current.p95Ms >= (apiThresholdsQ.data.value?.degradedP95Ms ?? 800) ? 'text-amber-600 dark:text-amber-400' : 'text-slate-900 dark:text-white'"
+        >
+          {{ current.p95Ms }} ms
+        </div>
+        <div class="text-[11px] text-slate-400 dark:text-slate-500">p50 {{ current.p50Ms }} · p99 {{ current.p99Ms }} ms</div>
+      </div>
+
+      <div class="col-span-2 px-4 py-3 sm:col-span-1">
+        <div class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Répartition p95</div>
+        <div class="mt-0.5 text-xl font-semibold tabular-nums text-slate-900 dark:text-white">{{ current.backendP95Ms }} ms</div>
+        <div class="text-[11px] text-slate-400 dark:text-slate-500">Backend {{ current.backendP95Ms }} · APIM {{ current.gatewayP95Ms }} ms</div>
+      </div>
     </div>
 
-    <!-- Carte de diagnostic automatique -->
+    <!-- Carte de diagnostic automatique (complète sur Vue globale, compacte ailleurs) -->
     <section
       v-if="diagnostic"
-      class="mb-5 rounded-xl border p-4"
+      class="mb-4 rounded-xl border px-4 py-3"
       :class="
         diagnostic.cur.health === 'down'
           ? 'border-red-200 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/35'
@@ -213,15 +231,18 @@ function inspectOperationErrors(op: string) {
       aria-label="Diagnostic automatique"
     >
       <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="space-y-1.5">
-          <div class="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
-            <Icon name="sparkles" class="h-4 w-4 text-sky-600 dark:text-sky-400" />
-            Diagnostic automatique · {{ diagnostic.cur.healthReason ? reasonLabel(diagnostic.cur.healthReason) : "anomalie détectée" }}
+        <div class="min-w-0 flex-1 space-y-1.5">
+          <div class="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+            <Icon name="sparkles" class="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
+            <span>Diagnostic automatique · {{ diagnostic.cur.healthReason ? reasonLabel(diagnostic.cur.healthReason) : "anomalie détectée" }}</span>
+            <span v-if="tab !== 'overview' || diagCollapsed" class="text-xs font-normal text-slate-600 dark:text-slate-300">
+              — {{ diagnostic.origin }}
+            </span>
           </div>
-          <ul class="space-y-1 text-xs text-slate-700 dark:text-slate-300">
+          <ul v-if="tab === 'overview' && !diagCollapsed" class="space-y-1 text-xs text-slate-700 dark:text-slate-300">
             <li>• <strong>Attribution :</strong> {{ diagnostic.origin }}</li>
             <li v-if="diagnostic.cur.failingOperations?.length">
-              • <strong>Route(s) en anomalie (15 min) :</strong>
+              • <strong>Route(s) en anomalie (15 min) :</strong>{{ " " }}
               <span v-for="(fop, idx) in diagnostic.cur.failingOperations" :key="fop.operation">
                 <template v-if="idx > 0">, </template>
                 <code class="font-mono font-semibold">{{ fop.operation }}</code>
@@ -233,20 +254,31 @@ function inspectOperationErrors(op: string) {
               <code class="font-mono">{{ whereOf(diagnostic.recentChange) }}</code> ({{ fmtTime(diagnostic.recentChange.time) }})
             </li>
             <li v-if="diagnostic.topExc">
-              • <strong>Exception backend dominante :</strong>
+              • <strong>Exception backend dominante :</strong>{{ " " }}
               <code class="font-mono font-semibold">{{ diagnostic.topExc.type }}</code>
               <span v-if="diagnostic.topExc.where"> dans <code class="font-mono">{{ diagnostic.topExc.where }}</code></span>
               ({{ fmt(diagnostic.topExc.count) }}×)
             </li>
           </ul>
         </div>
-        <button
-          type="button"
-          class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
-          @click="((reqStatus = 'errors'), (tab = 'errors'))"
-        >
-          Inspecter les erreurs →
-        </button>
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            v-if="tab === 'overview'"
+            type="button"
+            class="rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-white/60 dark:text-slate-300 dark:hover:bg-slate-800/60"
+            @click="diagCollapsed = !diagCollapsed"
+          >
+            {{ diagCollapsed ? "Détails" : "Réduire" }}
+          </button>
+          <button
+            v-if="tab !== 'errors'"
+            type="button"
+            class="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+            @click="((reqStatus = 'errors'), (tab = 'errors'))"
+          >
+            Inspecter les erreurs →
+          </button>
+        </div>
       </div>
     </section>
 

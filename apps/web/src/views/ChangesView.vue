@@ -97,21 +97,21 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
   </p>
 
   <template v-else>
-    <div class="mb-3 flex flex-wrap items-center gap-x-4 gap-y-2">
+    <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
       <SearchBox v-model="q" label="Rechercher un changement" placeholder="Ressource, API, opération…" />
       <FilterChips
         v-model="kind"
         label="Filtrer par type"
         :options="[{ value: 'all', label: 'Tous', count: all.length }, ...KINDS.filter((k) => kindCount(k)).map((k) => ({ value: k, label: CHANGE_LABEL[k], count: kindCount(k) }))]"
       />
-      <label class="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+      <label class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-slate-700 dark:text-slate-300">
         <input
           type="checkbox"
           :checked="failedOnly === '1'"
           class="h-4 w-4 rounded border-slate-300"
           @change="failedOnly = ($event.target as HTMLInputElement).checked ? '1' : '0'"
         />
-        Échecs seulement
+        Échecs
       </label>
       <div class="ml-auto flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
         <span aria-live="polite" class="tabular-nums">{{ rows.length }} / {{ all.length }}</span>
@@ -129,7 +129,7 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
 
     <p v-if="!all.length" class="card-surface p-5 text-sm text-slate-600 dark:text-slate-400">Aucun changement sur cette période.</p>
     <div v-else class="card-surface overflow-x-auto">
-      <table class="w-full min-w-[780px] text-sm">
+      <table class="w-full text-sm">
         <caption class="sr-only">Changements d'infrastructure, triables par colonne</caption>
         <thead class="border-b border-slate-200 bg-slate-50/80 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
           <tr>
@@ -137,33 +137,33 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
             <SortHeader label="Changement" :active="sort.key === 'kind'" :dir="sort.dir" @sort="toggle('kind', 'asc')" />
             <SortHeader label="Ressource" :active="sort.key === 'resource'" :dir="sort.dir" @sort="toggle('resource', 'asc')" />
             <SortHeader label="Résultat" :active="sort.key === 'status'" :dir="sort.dir" @sort="toggle('status', 'asc')" />
-            <th v-if="showActor" scope="col" class="px-4 py-2.5 text-left font-medium">Par</th>
-            <th scope="col" class="px-4 py-2.5 text-left font-medium">Opération Azure</th>
+            <th v-if="showActor" scope="col" class="px-3 py-2.5 text-left font-medium">Par</th>
+            <th scope="col" class="px-3 py-2.5 text-left font-medium">Opération Azure</th>
             <th scope="col" class="px-3 py-2.5 text-right font-medium"><span class="sr-only">Analyser</span></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
           <tr v-for="e in rows" :key="e.id" class="transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/40">
-            <td class="whitespace-nowrap px-4 py-2.5 tabular-nums text-xs">{{ fmtDate(e.time) }}</td>
-            <td class="px-4 py-2.5">
-              <span class="inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium" :class="CHANGE_BADGE_CLASS[e.kind]">
+            <td class="whitespace-nowrap px-3 py-2.5 tabular-nums text-xs">{{ fmtDate(e.time) }}</td>
+            <td class="whitespace-nowrap px-3 py-2.5">
+              <span class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium" :class="CHANGE_BADGE_CLASS[e.kind]">
                 <Icon :name="CHANGE_ICON_NAME[e.kind]" class="h-3 w-3" />
                 {{ CHANGE_LABEL[e.kind] }}
               </span>
             </td>
-            <td class="px-4 py-2.5 text-xs">
+            <td class="whitespace-nowrap px-3 py-2.5 text-xs">
               <span class="font-medium text-slate-900 dark:text-slate-100">{{ whereOf(e) }}</span>
-              <span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+              <span class="ml-1.5 inline-block whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
                 {{ e.resourceType === "apim" ? "APIM" : "Function App" }}
               </span>
             </td>
-            <td class="px-4 py-2.5 text-xs">
+            <td class="whitespace-nowrap px-3 py-2.5 text-xs">
               <span v-if="e.status === 'failed'" class="font-semibold text-red-700 dark:text-red-400">✗ Échec</span>
               <span v-else class="text-emerald-700 dark:text-emerald-400">✓ Réussi</span>
             </td>
-            <td v-if="showActor" class="px-4 py-2.5 text-xs">{{ e.actor ?? "—" }}</td>
-            <td class="px-4 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">{{ e.operation }}</td>
-            <td class="px-3 py-2.5 text-right">
+            <td v-if="showActor" class="max-w-[170px] truncate px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300" :title="e.actor">{{ e.actor ?? "—" }}</td>
+            <td class="max-w-[210px] truncate px-3 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400" :title="e.operation">{{ e.operation }}</td>
+            <td class="whitespace-nowrap px-3 py-2.5 text-right">
               <button
                 type="button"
                 class="whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-950/60"

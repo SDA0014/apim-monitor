@@ -166,7 +166,7 @@ async function handleLogout() {
               >
                 <div class="min-w-0">
                   <p class="truncate text-sm font-medium text-slate-900 dark:text-white">{{ du.displayName }}</p>
-                  <p class="truncate text-[11px] text-slate-500 dark:text-slate-400">{{ ROLE_META[du.role].description }}</p>
+                  <p class="text-[11px] leading-snug text-slate-500 dark:text-slate-400">{{ ROLE_META[du.role].description }}</p>
                 </div>
                 <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="ROLE_META[du.role].badge">
                   {{ busyEmail === du.email ? "…" : ROLE_META[du.role].label }}

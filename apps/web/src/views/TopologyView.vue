@@ -152,15 +152,6 @@ const inspectDetail = computed(() => {
         Vue de bout en bout APIM → APIs → Function Apps → Dépendances externes. Clique sur un nœud pour isoler son chemin.
       </p>
     </div>
-    <div v-if="selected" class="flex items-center gap-2">
-      <button
-        type="button"
-        class="h-8 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-        @click="selected = null"
-      >
-        Tout afficher
-      </button>
-    </div>
   </div>
 
   <NoConnectionState v-if="!connectionId" />
@@ -170,39 +161,7 @@ const inspectDetail = computed(() => {
   </div>
 
   <template v-else-if="data">
-    <!-- Panneau d'inspection du nœud sélectionné -->
-    <section v-if="inspectDetail" class="card-surface mb-5 p-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 class="font-mono text-sm font-semibold text-slate-900 dark:text-white">{{ inspectDetail.title }}</h2>
-          <p class="text-xs text-slate-500 dark:text-slate-400">{{ inspectDetail.subtitle }}</p>
-        </div>
-        <div class="flex items-center gap-2">
-          <RouterLink
-            v-if="inspectDetail.apiId"
-            :to="{ name: 'api', params: { apiId: inspectDetail.apiId } }"
-            class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
-          >
-            Ouvrir la fiche API →
-          </RouterLink>
-          <RouterLink
-            v-if="inspectDetail.apiId"
-            :to="{ path: '/explorer', query: { api: inspectDetail.apiId, status: 'errors', range } }"
-            class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          >
-            Voir les erreurs
-          </RouterLink>
-        </div>
-      </div>
-      <dl class="mt-3 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-xs sm:grid-cols-4 dark:border-slate-800">
-        <div v-for="m in inspectDetail.metrics" :key="m.label">
-          <dt class="text-slate-500 dark:text-slate-400">{{ m.label }}</dt>
-          <dd class="mt-0.5 text-sm font-semibold tabular-nums text-slate-900 dark:text-white">{{ m.value }}</dd>
-        </div>
-      </dl>
-    </section>
-
-    <!-- Architecture en 4 couches -->
+    <!-- Architecture en 4 couches (stables sans saut vertical lors de la sélection) -->
     <div class="grid gap-4 lg:grid-cols-4">
       <!-- Colonne 1: Passerelle APIM -->
       <div class="space-y-3">
@@ -340,9 +299,57 @@ const inspectDetail = computed(() => {
               <span class="tabular-nums" :class="dep.failed ? 'font-semibold text-red-600 dark:text-red-400' : ''">{{ fmt(dep.failed) }} échecs</span>
               <span class="tabular-nums">{{ dep.p95Ms }} ms</span>
             </div>
+            <div v-if="dep.fromApps.length" class="mt-2 flex flex-wrap gap-1">
+              <span v-for="fn in dep.fromApps" :key="fn" class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                ← {{ fn }}
+              </span>
+            </div>
           </button>
         </div>
       </div>
     </div>
+
+    <!-- Barre d'inspection collante en bas (évite le décalage vertical des colonnes) -->
+    <section
+      v-if="inspectDetail"
+      class="card-surface sticky bottom-4 z-10 mt-5 p-4 shadow-lg ring-1 ring-slate-200/80 dark:ring-slate-700"
+      aria-label="Détail du nœud sélectionné"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="font-mono text-sm font-semibold text-slate-900 dark:text-white">{{ inspectDetail.title }}</h2>
+          <p class="text-xs text-slate-500 dark:text-slate-400">{{ inspectDetail.subtitle }}</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <RouterLink
+            v-if="inspectDetail.apiId"
+            :to="{ name: 'api', params: { apiId: inspectDetail.apiId } }"
+            class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+          >
+            Ouvrir la fiche API →
+          </RouterLink>
+          <RouterLink
+            v-if="inspectDetail.apiId"
+            :to="{ path: '/explorer', query: { api: inspectDetail.apiId, status: 'errors', range } }"
+            class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            Voir les erreurs
+          </RouterLink>
+          <button
+            type="button"
+            class="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            @click="selected = null"
+          >
+            Tout afficher
+          </button>
+        </div>
+      </div>
+      <dl class="mt-3 grid grid-cols-2 gap-3 border-t border-slate-100 pt-3 text-xs sm:grid-cols-4 dark:border-slate-800">
+        <div v-for="m in inspectDetail.metrics" :key="m.label">
+          <dt class="text-slate-500 dark:text-slate-400">{{ m.label }}</dt>
+          <dd class="mt-0.5 text-sm font-semibold tabular-nums text-slate-900 dark:text-white">{{ m.value }}</dd>
+        </div>
+      </dl>
+    </section>
   </template>
 </template>

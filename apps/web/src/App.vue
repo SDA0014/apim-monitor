@@ -4,6 +4,7 @@ import { RouterView, useRoute } from "vue-router";
 import AlertBanner from "./components/AlertBanner.vue";
 import AppHeader from "./components/layout/AppHeader.vue";
 import CommandPalette from "./components/layout/CommandPalette.vue";
+import { tvFullscreen } from "./lib/shell";
 
 const route = useRoute();
 const isLoginRoute = computed(() => route.name === "login");
@@ -22,7 +23,7 @@ const isLoginRoute = computed(() => route.name === "login");
       Aller au contenu
     </a>
 
-    <div class="sticky top-0 z-20">
+    <div v-if="!tvFullscreen" class="sticky top-0 z-20">
       <AlertBanner />
       <AppHeader />
     </div>

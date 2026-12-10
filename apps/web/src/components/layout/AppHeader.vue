@@ -69,8 +69,8 @@ const ghostBtn =
 <template>
   <header class="border-b border-slate-200/90 bg-white/95 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95">
     <!-- Ligne 1 : Marque + Source / Contrôles globaux -->
-    <div class="mx-auto flex h-12 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
-      <div class="flex min-w-0 items-center gap-2">
+    <div class="mx-auto flex h-12 max-w-7xl items-center justify-between gap-2 px-4 sm:gap-3 sm:px-6 lg:px-8">
+      <div class="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
         <RouterLink to="/" class="flex shrink-0 items-center gap-2 text-sm font-semibold tracking-tight text-slate-900 dark:text-white">
           <span class="grid h-6 w-6 place-items-center rounded-md bg-sky-600 text-white">
             <Icon name="activity" class="h-3.5 w-3.5" />
@@ -81,46 +81,48 @@ const ghostBtn =
         <ConnectionSelect :status-dot="statusMeta.dot" :status-title="statusMeta.text" />
       </div>
 
-      <div class="flex items-center gap-1.5">
-        <RangeSelect v-model="selectedRange" />
+      <div class="flex shrink-0 items-center gap-1 sm:gap-1.5">
+        <template v-if="hasConn">
+          <RangeSelect v-model="selectedRange" />
 
-        <span class="mx-1 hidden h-4 w-px bg-slate-200 sm:block dark:bg-slate-800" aria-hidden="true" />
+          <span class="mx-1 hidden h-4 w-px bg-slate-200 sm:block dark:bg-slate-800" aria-hidden="true" />
 
-        <button
-          type="button"
-          class="hidden h-7 items-center gap-1.5 rounded-md px-2 text-xs text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 sm:flex dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
-          title="Recherche rapide (Ctrl+K ou /)"
-          @click="paletteOpen = true"
-        >
-          <Icon name="search" class="h-3.5 w-3.5" />
-          <kbd class="rounded border border-slate-200 bg-slate-50 px-1 text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
-            {{ isMac ? "⌘K" : "Ctrl K" }}
-          </kbd>
-        </button>
-        <button type="button" :class="[ghostBtn, 'sm:hidden']" aria-label="Rechercher" @click="paletteOpen = true">
-          <Icon name="search" class="h-3.5 w-3.5" />
-        </button>
+          <button
+            type="button"
+            class="hidden h-7 items-center gap-1.5 rounded-md px-2 text-xs text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 sm:flex dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+            title="Recherche rapide (Ctrl+K ou /)"
+            @click="paletteOpen = true"
+          >
+            <Icon name="search" class="h-3.5 w-3.5" />
+            <kbd class="rounded border border-slate-200 bg-slate-50 px-1 text-[10px] text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
+              {{ isMac ? "⌘K" : "Ctrl K" }}
+            </kbd>
+          </button>
+          <button type="button" :class="[ghostBtn, 'sm:hidden']" aria-label="Rechercher" @click="paletteOpen = true">
+            <Icon name="search" class="h-3.5 w-3.5" />
+          </button>
 
-        <button
-          type="button"
-          :class="ghostBtn"
-          :title="livePaused ? 'Reprendre l\'auto-actualisation' : `Auto-actualisation active (${updatedAgo})`"
-          :aria-label="livePaused ? 'Reprendre l\'auto-actualisation' : 'Mettre en pause l\'auto-actualisation'"
-          :aria-pressed="livePaused"
-          @click="livePaused = !livePaused"
-        >
-          <Icon :name="livePaused ? 'play' : 'pause'" class="h-3.5 w-3.5" />
-        </button>
+          <button
+            type="button"
+            :class="ghostBtn"
+            :title="livePaused ? 'Reprendre l\'auto-actualisation' : `Auto-actualisation active (${updatedAgo})`"
+            :aria-label="livePaused ? 'Reprendre l\'auto-actualisation' : 'Mettre en pause l\'auto-actualisation'"
+            :aria-pressed="livePaused"
+            @click="livePaused = !livePaused"
+          >
+            <Icon :name="livePaused ? 'play' : 'pause'" class="h-3.5 w-3.5" />
+          </button>
 
-        <button
-          type="button"
-          :class="ghostBtn"
-          :title="`Rafraîchir maintenant (actualisé ${updatedAgo})`"
-          :aria-label="`Rafraîchir les données (actualisé ${updatedAgo})`"
-          @click="refresh"
-        >
-          <span :class="overview.isFetching.value ? 'animate-spin' : ''"><Icon name="refresh" class="h-3.5 w-3.5" /></span>
-        </button>
+          <button
+            type="button"
+            :class="ghostBtn"
+            :title="`Rafraîchir maintenant (actualisé ${updatedAgo})`"
+            :aria-label="`Rafraîchir les données (actualisé ${updatedAgo})`"
+            @click="refresh"
+          >
+            <span :class="overview.isFetching.value ? 'animate-spin' : ''"><Icon name="refresh" class="h-3.5 w-3.5" /></span>
+          </button>
+        </template>
 
         <button type="button" :class="ghostBtn" :title="themeMeta.label" :aria-label="themeMeta.label" @click="cycleTheme">
           <Icon :name="themeMeta.icon" class="h-3.5 w-3.5" />

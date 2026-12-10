@@ -96,7 +96,7 @@ function clearAll() {
 </script>
 
 <template>
-  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+  <div class="border-t border-slate-200/80 pt-4 dark:border-slate-800">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <span class="text-xs font-semibold text-slate-800 dark:text-slate-200">
         Adresses IP autorisées
@@ -135,8 +135,8 @@ function clearAll() {
       <input
         v-model="input"
         type="text"
-        placeholder="IP ou CIDR (ex. 203.0.113.10, 10.0.0.0/24)"
-        class="input-surface h-7 w-72 max-w-full px-2 font-mono text-xs"
+        placeholder="IP ou CIDR (ex. 10.0.0.0/24)"
+        class="input-surface h-7 min-w-[220px] flex-1 max-w-sm px-2 font-mono text-xs"
         @keydown.enter.prevent="addEntries"
       />
       <button

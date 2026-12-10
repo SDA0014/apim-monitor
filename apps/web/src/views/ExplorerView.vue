@@ -151,18 +151,20 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
   </div>
 
   <div v-else class="card-surface overflow-x-auto">
-    <table class="w-full min-w-[900px] text-xs">
+    <table class="w-full text-xs">
       <caption class="sr-only">Requêtes récentes de la passerelle APIM</caption>
       <thead class="border-b border-slate-200 bg-slate-50/80 text-left text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
         <tr>
-          <th class="px-4 py-2.5 font-medium">Heure</th>
-          <th class="px-4 py-2.5 font-medium">API</th>
-          <th class="px-4 py-2.5 font-medium">Opération</th>
-          <th class="px-4 py-2 font-medium">APIM → Backend</th>
-          <th class="px-4 py-2.5 font-medium">Temps (APIM / Back)</th>
-          <th class="px-4 py-2.5 font-medium">Cause / Message</th>
-          <th class="px-4 py-2.5 font-medium">IP appelant</th>
-          <th class="px-4 py-2.5 font-medium">CorrelationId</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">Heure</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">API</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">Opération</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">APIM → Back</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">
+            Temps <span class="font-normal text-slate-400">(<span class="text-indigo-500">●</span>/<span class="text-sky-500">●</span>)</span>
+          </th>
+          <th class="px-3 py-2.5 font-medium">Cause / Message</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">IP</th>
+          <th class="whitespace-nowrap px-3 py-2.5 font-medium">CorrelationId</th>
         </tr>
       </thead>
       <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -172,8 +174,8 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
           class="cursor-pointer transition-colors hover:bg-sky-50/60 dark:hover:bg-sky-950/30"
           @click="openTrace(r)"
         >
-          <td class="whitespace-nowrap px-4 py-2.5 tabular-nums text-slate-500 dark:text-slate-400">{{ hhmmss(r.time) }}</td>
-          <td class="px-4 py-2.5">
+          <td class="whitespace-nowrap px-3 py-2.5 tabular-nums text-slate-500 dark:text-slate-400">{{ hhmmss(r.time) }}</td>
+          <td class="whitespace-nowrap px-3 py-2.5">
             <RouterLink
               :to="{ name: 'api', params: { apiId: r.apiId } }"
               class="font-mono font-semibold text-sky-700 hover:underline dark:text-sky-400"
@@ -182,30 +184,30 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
               {{ r.apiId }}
             </RouterLink>
           </td>
-          <td class="px-4 py-2.5 font-mono text-slate-800 dark:text-slate-200">{{ r.operation }}</td>
-          <td class="px-4 py-2.5 font-mono">
+          <td class="max-w-[200px] truncate whitespace-nowrap px-3 py-2.5 font-mono text-slate-800 dark:text-slate-200" :title="r.operation">{{ r.operation }}</td>
+          <td class="whitespace-nowrap px-3 py-2.5 font-mono">
             <span class="rounded px-1.5 py-0.5 font-semibold" :class="codeBadge(r.responseCode)">{{ r.responseCode }}</span>
             <span v-if="r.backendResponseCode !== null" class="ml-1 text-slate-400">→ {{ r.backendResponseCode }}</span>
           </td>
-          <td class="px-4 py-2.5">
-            <div class="flex items-center gap-2">
-              <span class="w-14 text-right font-semibold tabular-nums">{{ r.totalTimeMs }} ms</span>
-              <div class="flex h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" :title="`APIM ${r.gatewayTimeMs} ms · Backend ${r.backendTimeMs} ms`">
+          <td class="whitespace-nowrap px-3 py-2.5">
+            <div class="flex items-center gap-1.5">
+              <span class="w-12 text-right font-semibold tabular-nums">{{ r.totalTimeMs }} ms</span>
+              <div class="flex h-1.5 w-14 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" :title="`APIM ${r.gatewayTimeMs} ms · Backend ${r.backendTimeMs} ms`">
                 <div class="bg-indigo-500" :style="{ width: `${r.totalTimeMs ? (r.gatewayTimeMs / r.totalTimeMs) * 100 : 0}%` }" />
                 <div class="bg-sky-500" :style="{ width: `${r.totalTimeMs ? (r.backendTimeMs / r.totalTimeMs) * 100 : 0}%` }" />
               </div>
             </div>
           </td>
-          <td class="max-w-xs truncate px-4 py-2.5 text-slate-600 dark:text-slate-300">
+          <td class="max-w-[210px] truncate px-3 py-2.5 text-slate-600 dark:text-slate-300">
             <span v-if="r.errorReason" class="mr-1 font-medium text-red-700 dark:text-red-400">{{ r.errorReason }}</span>
             <span v-if="r.errorMessage" class="text-slate-500 dark:text-slate-400">{{ r.errorMessage }}</span>
             <span v-else-if="!r.errorReason" class="text-slate-400">—</span>
           </td>
-          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400">
+          <td class="whitespace-nowrap px-3 py-2.5 font-mono text-slate-500 dark:text-slate-400">
             {{ r.callerIp ?? "—" }}
           </td>
-          <td class="px-4 py-2.5 font-mono text-sky-700 underline decoration-sky-400/50 dark:text-sky-400">
-            {{ r.correlationId.slice(0, 12) }}…
+          <td class="whitespace-nowrap px-3 py-2.5 font-mono text-sky-700 underline decoration-sky-400/50 dark:text-sky-400">
+            {{ r.correlationId.slice(0, 10) }}…
           </td>
         </tr>
         <tr v-if="!rows.length">

@@ -60,17 +60,17 @@ const unauthorized = computed(() => list.error.value instanceof ApiError && list
 const visibleTabs = computed(() => {
   const items: { id: "connections" | "rules" | "maintenance" | "channels" | "thresholds" | "users" | "audit"; label: string }[] = [];
   if (canManageConnections.value) {
-    items.push({ id: "connections", label: `Connexions & Function Apps (${list.data.value?.length ?? 0})` });
+    items.push({ id: "connections", label: `Connexions (${list.data.value?.length ?? 0})` });
   }
-  items.push({ id: "rules", label: "Règles & Événements" });
-  items.push({ id: "maintenance", label: "Maintenance & Silence" });
+  items.push({ id: "rules", label: "Règles" });
+  items.push({ id: "maintenance", label: "Maintenance" });
   if (canManageChannels.value) {
-    items.push({ id: "channels", label: "Canaux (Teams / Slack / Webhook)" });
+    items.push({ id: "channels", label: "Canaux" });
   }
   items.push({ id: "thresholds", label: "Seuils & SLO" });
   if (canManageUsers.value) {
-    items.push({ id: "users", label: "Utilisateurs & Droits" });
-    items.push({ id: "audit", label: "Journal d'audit" });
+    items.push({ id: "users", label: "Utilisateurs" });
+    items.push({ id: "audit", label: "Audit" });
   }
   return items;
 });
@@ -150,17 +150,15 @@ function historyDays(r: TestResult): string {
       <div class="flex flex-wrap items-center gap-2">
         <h1 class="text-xl font-semibold tracking-tight text-slate-900 dark:text-white">Administration</h1>
         <span
-          v-if="status.data.value"
+          v-if="status.data.value && (status.data.value.authMode === 'token' || status.data.value.authMode === 'open' || (status.data.value.authRequired && !status.data.value.user))"
           class="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
         >
           {{
-            status.data.value.authMode === "microsoft" || status.data.value.authMode === "entra" || status.data.value.authMode === "demo"
-              ? status.data.value.user
-                ? `${status.data.value.authMode === "microsoft" ? "Microsoft Entra ID" : status.data.value.authMode === "demo" ? "Démo" : "Easy Auth"} · ${status.data.value.user} (${ROLE_META[status.data.value.role].label})`
+            status.data.value.authMode === "token"
+              ? "Jeton admin"
+              : status.data.value.authMode === "open"
+                ? "Accès ouvert (dev)"
                 : "Authentification SSO requise"
-              : status.data.value.authMode === "token"
-                ? "Jeton admin"
-                : "Accès ouvert (dev)"
           }}
         </span>
       </div>
@@ -278,10 +276,10 @@ function historyDays(r: TestResult): string {
               IP filtrées ({{ c.allowedIps.length }})
             </span>
             <span v-if="!c.enabled" class="rounded bg-slate-200 px-2 py-0.5 text-xs dark:bg-slate-700 dark:text-slate-200">Désactivée</span>
-            <div class="ml-auto flex gap-2 text-xs">
+            <div class="ml-auto flex gap-1 text-xs">
               <button
                 type="button"
-                class="rounded-lg border border-slate-300 px-2.5 py-1.5 font-medium transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                class="rounded-md px-2.5 py-1.5 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                 :disabled="tests[c.id] === 'running'"
                 @click="runTest(c.id)"
               >
@@ -290,14 +288,14 @@ function historyDays(r: TestResult): string {
               <template v-if="!c.builtin">
                 <button
                   type="button"
-                  class="rounded-lg border border-slate-300 px-2.5 py-1.5 font-medium transition-colors hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                  class="rounded-md px-2.5 py-1.5 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                   @click="((editing = c), (formError = ''))"
                 >
                   Modifier
                 </button>
                 <button
                   type="button"
-                  class="rounded-lg border border-red-300 px-2.5 py-1.5 font-medium text-red-700 transition-colors hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
+                  class="rounded-md px-2.5 py-1.5 font-medium text-red-600 transition-colors hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
                   @click="confirmRemove(c)"
                 >
                   Supprimer

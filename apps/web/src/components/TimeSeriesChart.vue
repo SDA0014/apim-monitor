@@ -32,8 +32,11 @@ function changeMarks() {
     .map((c) => ({
       xAxis: Date.parse(c.time),
       name: `${CHANGE_LABEL[c.kind]}${c.status === "failed" ? " (échec)" : ""}\n${whereOf(c)}`,
+      symbol: ["none", "circle"],
+      symbolSize: 6,
       lineStyle: { color: c.status === "failed" ? "#dc2626" : CHANGE_COLOR[c.kind], type: "dashed", width: 1.5 },
-      label: { show: true, formatter: CHANGE_LABEL[c.kind].slice(0, 4).toUpperCase(), position: "end", fontSize: 10 },
+      itemStyle: { color: c.status === "failed" ? "#dc2626" : CHANGE_COLOR[c.kind] },
+      label: { show: false },
     }));
 }
 
@@ -93,19 +96,12 @@ function render() {
         textStyle: { color: c.tooltipText, fontSize: 12 },
       },
       legend: { data: legendData, textStyle: { color: c.muted, fontSize: 12 }, top: 0 },
-      grid: { left: 48, right: 54, top: 56, bottom: 64 },
+      grid: { left: 48, right: 54, top: 42, bottom: 64 },
       dataZoom: dataZoomOption(props.zoom, true).map((dz) =>
         dz.type === "slider"
           ? { ...dz, backgroundColor: c.sliderBg, borderColor: c.sliderBorder, fillerColor: c.sliderFiller, textStyle: { color: c.muted } }
           : dz,
       ),
-      toolbox: {
-        right: 8,
-        top: -4,
-        itemSize: 14,
-        iconStyle: { borderColor: c.muted },
-        feature: { dataZoom: { yAxisIndex: "none", title: { zoom: "Zoom sur une zone", back: "Annuler le zoom" } } },
-      },
       xAxis: {
         type: "time",
         axisLine: { lineStyle: { color: c.axisLine } },
@@ -144,7 +140,8 @@ function render() {
           },
           data: props.points.map((p) => [p.t, p.requests]),
           markLine: {
-            symbol: "none",
+            symbol: ["none", "circle"],
+            symbolSize: 6,
             animation: false,
             data: changeMarks(),
             tooltip: { formatter: (p: { name: string }) => p.name.replace("\n", "<br/>") },
