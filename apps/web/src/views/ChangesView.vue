@@ -6,6 +6,7 @@ import Icon from "../components/layout/Icon.vue";
 import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
 import SortHeader from "../components/table/SortHeader.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { useRouteQuery, useSort } from "../composables/useRouteQuery";
 import { api } from "../lib/api";
@@ -25,6 +26,7 @@ const { state: sort, toggle } = useSort(["time", "kind", "resource", "status"] a
 const { data, isPending, error } = useQuery({
   queryKey: ["changes", connectionId, range],
   queryFn: () => api.changes(connectionId.value, range.value),
+  enabled: computed(() => Boolean(connectionId.value)),
   refetchInterval: computed(() => (livePaused.value ? false : 60_000)),
 });
 
@@ -82,7 +84,8 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
     </div>
   </div>
 
-  <SkeletonBlock v-if="isPending" :rows="4" height="h-64" />
+  <NoConnectionState v-if="!connectionId" />
+  <SkeletonBlock v-else-if="isPending" :rows="4" height="h-64" />
   <div v-else-if="error" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
     Erreur: {{ error.message }}
   </div>

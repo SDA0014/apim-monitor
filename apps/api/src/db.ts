@@ -2,8 +2,6 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const DEMO_CONNECTION_ID = "demo";
-
 export type SqliteJournalMode = "WAL" | "DELETE" | "TRUNCATE";
 
 // dataDir = ":memory:" pour les tests.
@@ -18,7 +16,7 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
     CREATE TABLE IF NOT EXISTS connections (
       id                TEXT PRIMARY KEY,
       name              TEXT NOT NULL UNIQUE,
-      kind              TEXT NOT NULL CHECK (kind IN ('mock', 'loganalytics')),
+      kind              TEXT NOT NULL DEFAULT 'loganalytics' CHECK (kind IN ('loganalytics')),
       workspace_id      TEXT,
       auth              TEXT NOT NULL DEFAULT 'host' CHECK (auth IN ('host', 'service_principal')),
       tenant_id         TEXT,
@@ -96,6 +94,7 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
       slo_target          REAL NOT NULL,
       error_codes         TEXT NOT NULL DEFAULT '["5xx"]',
       ignored_codes       TEXT NOT NULL DEFAULT '[]',
+      allowed_ips         TEXT NOT NULL DEFAULT '[]',
       updated_at          TEXT NOT NULL
     );
 
@@ -110,6 +109,7 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
       slo_target          REAL NOT NULL,
       error_codes         TEXT NOT NULL DEFAULT '["5xx"]',
       ignored_codes       TEXT NOT NULL DEFAULT '[]',
+      allowed_ips         TEXT NOT NULL DEFAULT '[]',
       updated_at          TEXT NOT NULL,
       PRIMARY KEY (connection_id, api_id)
     );
@@ -273,7 +273,7 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
     }
   }
 
-  // Migration: codes HTTP d'erreur et ignorés sur les seuils existants.
+  // Migration: codes HTTP d'erreur, ignorés et IP autorisées sur les seuils existants.
   for (const tbl of ["connection_thresholds", "api_thresholds"] as const) {
     const tCols = db.prepare(`PRAGMA table_info(${tbl})`).all() as unknown as { name: string }[];
     if (!tCols.some((c) => c.name === "error_codes")) {
@@ -282,47 +282,13 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
     if (!tCols.some((c) => c.name === "ignored_codes")) {
       db.exec(`ALTER TABLE ${tbl} ADD COLUMN ignored_codes TEXT NOT NULL DEFAULT '[]'`);
     }
+    if (!tCols.some((c) => c.name === "allowed_ips")) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN allowed_ips TEXT NOT NULL DEFAULT '[]'`);
+    }
   }
 
-  // Connexion de démonstration toujours disponible (données fictives).
-  const now = new Date().toISOString();
-  db.prepare(
-    `INSERT OR IGNORE INTO connections (id, name, kind, builtin, created_at, updated_at)
-     VALUES (?, 'Démo (données fictives)', 'mock', 1, ?, ?)`,
-  ).run(DEMO_CONNECTION_ID, now, now);
-
-  // Function Apps de démonstration, rattachées aux API de démo (idempotent sur base existante).
-  db.prepare("DELETE FROM function_apps WHERE connection_id = ? AND id = 'demo-func-core-prd'").run(DEMO_CONNECTION_ID);
-  const demoApp = db.prepare(
-    `INSERT INTO function_apps (id, connection_id, name, resource_id, api_ids, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET name = excluded.name, resource_id = excluded.resource_id, api_ids = excluded.api_ids, updated_at = excluded.updated_at`,
-  );
-  const rid = (n: string) =>
-    `/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/demo/providers/microsoft.insights/components/${n}`;
-  for (const [n, apis] of [
-    ["func-snowflake-prd", ["gl-api"]],
-    ["func-documents-prd", ["p-le-dev-documents-locataires"]],
-    ["func-attestation-prd", ["p-le-dev-attestation-d-assurance"]],
-  ] as const) {
-    demoApp.run(`demo-${n}`, DEMO_CONNECTION_ID, n, rid(n), JSON.stringify(apis), now, now);
-  }
-
-  // Règles d'événements pré-configurées pour la connexion de démonstration.
-  const demoRule = db.prepare(
-    `INSERT OR IGNORE INTO watch_rules
-      (id, connection_id, name, family, metric, target, api_id, threshold, window_range, severity, notify_teams, enabled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
-  );
-  for (const [id, name, family, metric, target, apiId, threshold, windowRange, severity] of [
-    ["demo-rule-1", "Échecs dépendance PDF Renderer", "backend", "dependency_failures", "PDF Renderer", "p-le-dev-documents-locataires", 1, "1h", "down"],
-    ["demo-rule-2", "Exceptions TimeoutException", "backend", "exception_type", "TimeoutException", "p-le-dev-documents-locataires", 3, "1h", "degraded"],
-    ["demo-rule-3", "Codes 5xx sur Documents", "apim", "status_code", "5xx", "p-le-dev-documents-locataires", 1, "1h", "degraded"],
-    ["demo-rule-4", "Déploiement Azure en échec", "activity", "failed_change", null, null, 1, "7d", "down"],
-    ["demo-rule-5", "Latence InfosCompteClient > 600 ms", "apim", "operation_latency", "InfosCompteClient", "gl-api", 600, "1h", "info"],
-  ] as const) {
-    demoRule.run(id, DEMO_CONNECTION_ID, name, family, metric, target, apiId, threshold, windowRange, severity, now, now);
-  }
+  // Nettoie d'éventuelles anciennes connexions de démo si la base existait avant.
+  db.prepare("DELETE FROM connections WHERE builtin = 1 OR kind = 'mock'").run();
 
   return db;
 }

@@ -18,8 +18,9 @@ const qc = useQueryClient();
 const now = useNow(1000);
 
 const refetchInterval = computed(() => (livePaused.value ? false : 30_000));
-const overview = useQuery({ queryKey: ["overview", connectionId, "1h"], queryFn: () => api.overview(connectionId.value, "1h"), refetchInterval });
-const incidents = useQuery({ queryKey: ["incidents", connectionId], queryFn: () => api.incidents(connectionId.value), refetchInterval });
+const hasConn = computed(() => Boolean(connectionId.value));
+const overview = useQuery({ queryKey: ["overview", connectionId, "1h"], queryFn: () => api.overview(connectionId.value, "1h"), enabled: hasConn, refetchInterval });
+const incidents = useQuery({ queryKey: ["incidents", connectionId], queryFn: () => api.incidents(connectionId.value), enabled: hasConn, refetchInterval });
 
 const openIncidents = computed(() => (incidents.data.value ?? []).filter((i) => !i.resolvedAt).length);
 
@@ -35,6 +36,7 @@ const links: { label: string; to: string; names: string[]; badge?: boolean }[] =
 const isActive = (names: string[]) => names.includes(String(route.name));
 
 const statusMeta = computed(() => {
+  if (!connectionId.value) return { dot: "bg-slate-300", text: "Aucune connexion configurée" };
   const list = overview.data.value ?? [];
   const down = list.filter((a) => a.health === "down").length;
   const degraded = list.filter((a) => a.health === "degraded").length;

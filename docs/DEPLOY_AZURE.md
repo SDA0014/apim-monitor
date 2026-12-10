@@ -59,6 +59,9 @@ Variables d'environnement clés à injecter dans votre conteneur :
 
 ## 3. Option 1 (La moins chère) : Azure Container Apps
 
+> [!TIP]
+> Consultez [DOCKER.md](./DOCKER.md) pour la check-list complète avant build (`package-lock.json`, `.dockerignore`, CSP, variables runtime) et les tests Docker en local.
+
 ### 3.1 Construire et pousser l'image mono-conteneur
 
 **Avec GHCR (0 €/mois)** :

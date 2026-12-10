@@ -36,7 +36,7 @@ flowchart LR
    az account show --query "{Nom:name, SubscriptionId:id}" -o table
    ```
 2. **Docker Desktop** (uniquement si vous poussez vers GHCR) **OU** rien en local si vous utilisez `az acr build`.
-3. Être placé à la racine du projet `C:\Users\Sofiene\apim-monitor`.
+3. Être placé à la racine du projet `<dossier-du-projet>`.
 
 ### Définir vos variables de session PowerShell
 Exécutez ce bloc une fois dans votre terminal PowerShell (gardez ce terminal ouvert jusqu'à la fin) :
@@ -53,6 +53,9 @@ $APP_NAME = "ca-apim-monitor"
 ---
 
 ## Étape 2 — Construire et publier l'image Docker mono-conteneur
+
+> [!TIP]
+> Consultez [DOCKER.md](./DOCKER.md) pour savoir quoi vérifier ou adapter avant de lancer `docker build` (`.dockerignore`, lockfile, CSP, variables d'environnement et tests en local).
 
 Le [Dockerfile](../Dockerfile) à la racine compile l'API et le frontend Vue dans **une seule image** (`port 3000`). Choisissez l'une des deux options :
 
@@ -280,7 +283,7 @@ Plus tard dans l'interface (**Administration → Connexions**), sélectionnez **
 2. Copiez **Directory (tenant) ID** et **Application (client) ID**.
 3. Allez dans **Certificates & secrets → New client secret** et copiez la **Value** (le secret).
 4. Ouvrez `$APP_URL` dans votre navigateur :
-   - Connectez-vous en 1 clic avec le compte démo **Sofiene (Admin)**.
+   - Connectez-vous en 1 clic avec le compte démo **Administrateur (Démo)**.
    - Allez dans **Administration → Utilisateurs & Droits**.
    - Remplissez **Configuration SSO Microsoft Entra ID** :
      - Cochez **Activer le SSO Microsoft**

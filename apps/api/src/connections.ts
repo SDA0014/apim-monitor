@@ -3,7 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { decrypt, encrypt } from "./crypto.js";
 import { HttpError } from "./errors.js";
 
-export type ConnectionKind = "mock" | "loganalytics";
+export type ConnectionKind = "loganalytics";
 export type AuthMode = "host" | "service_principal";
 
 // Ce que l'on expose au client: jamais le secret, seulement sa présence.

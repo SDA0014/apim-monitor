@@ -23,6 +23,7 @@ export type HealthThresholds = {
   sloTarget: number; // défaut 0.999 (99.9 %)
   errorCodes?: string[]; // codes comptés en erreur (défaut ["5xx"])
   ignoredCodes?: number[]; // codes ignorés dans les erreurs/SLO (ex. [404])
+  allowedIps?: string[]; // adresses IP / CIDR autorisées à superviser (vide = toutes)
 };
 
 export const DEFAULT_THRESHOLDS: Required<HealthThresholds> = {
@@ -33,6 +34,7 @@ export const DEFAULT_THRESHOLDS: Required<HealthThresholds> = {
   sloTarget: 0.999,
   errorCodes: ["5xx"],
   ignoredCodes: [],
+  allowedIps: [],
 };
 
 export type HealthInput = {

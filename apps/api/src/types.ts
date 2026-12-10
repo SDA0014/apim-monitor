@@ -1,5 +1,3 @@
-import type { IncidentDto } from "./incidents.js";
-
 export type Health = "ok" | "degraded" | "down" | "unknown"; // unknown = aucun trafic récent, ni habituel
 // Pourquoi l'API n'est pas "ok": erreurs 5xx, route en erreur, latence, trafic en chute ou silence total.
 export type HealthReason = "errors" | "operation_errors" | "latency" | "traffic_drop" | "silence";
@@ -102,6 +100,7 @@ export type GatewayRequestLog = {
   backendTimeMs: number;
   gatewayTimeMs: number;
   correlationId: string;
+  callerIp?: string | null;
   errorSource: string | null;
   errorReason: string | null;
   errorMessage: string | null;
@@ -243,5 +242,4 @@ export interface MetricsService {
   backend(apps: FunctionAppRef[], range: Range): Promise<FunctionAppBackend[]>;
   requests(range: Range, filter: RequestFilter): Promise<GatewayRequestLog[]>;
   trace(correlationId: string, apps: FunctionAppRef[]): Promise<TraceResult>;
-  demoIncidents?(): IncidentDto[];
 }

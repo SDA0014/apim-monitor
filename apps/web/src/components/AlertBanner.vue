@@ -12,6 +12,7 @@ import Icon from "./layout/Icon.vue";
 const { data } = useQuery({
   queryKey: ["overview", connectionId, "1h"],
   queryFn: () => api.overview(connectionId.value, "1h"),
+  enabled: computed(() => Boolean(connectionId.value)),
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 

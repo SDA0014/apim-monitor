@@ -12,6 +12,7 @@ import SearchBox from "../components/table/SearchBox.vue";
 import TimeSeriesChart from "../components/TimeSeriesChart.vue";
 import TraceDrawer from "../components/TraceDrawer.vue";
 import KpiCard from "../components/ui/KpiCard.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { useRouteQuery } from "../composables/useRouteQuery";
 import { api } from "../lib/api";
@@ -39,36 +40,39 @@ const activeCorrelationId = ref<string | null>(null);
 const comparingChange = ref<ChangeEvent | null>(null);
 
 const refetchInterval = computed(() => (livePaused.value ? false : 30_000));
+const hasConn = computed(() => Boolean(connectionId.value));
 
-const series = useQuery({ queryKey: ["timeseries", connectionId, props.apiId, range], queryFn: () => api.timeseries(connectionId.value, props.apiId, range.value), refetchInterval });
+const series = useQuery({ queryKey: ["timeseries", connectionId, props.apiId, range], queryFn: () => api.timeseries(connectionId.value, props.apiId, range.value), enabled: hasConn, refetchInterval });
 const compareQ = useQuery({
   queryKey: ["timeseries-compare", connectionId, props.apiId, range, compare],
   queryFn: () => api.timeseriesCompare(connectionId.value, props.apiId, range.value, compare.value as CompareOffset),
-  enabled: computed(() => compare.value !== "none"),
+  enabled: computed(() => hasConn.value && compare.value !== "none"),
   refetchInterval,
 });
-const ops = useQuery({ queryKey: ["operations", connectionId, props.apiId, range], queryFn: () => api.operations(connectionId.value, props.apiId, range.value), refetchInterval });
+const ops = useQuery({ queryKey: ["operations", connectionId, props.apiId, range], queryFn: () => api.operations(connectionId.value, props.apiId, range.value), enabled: hasConn, refetchInterval });
 const consumersQ = useQuery({
   queryKey: ["api-consumers", connectionId, props.apiId, range],
   queryFn: () => api.apiConsumers(connectionId.value, props.apiId, range.value),
+  enabled: hasConn,
   refetchInterval,
 });
-const codes = useQuery({ queryKey: ["status-codes", connectionId, props.apiId, range], queryFn: () => api.statusCodes(connectionId.value, props.apiId, range.value), refetchInterval });
-const changesQ = useQuery({ queryKey: ["changes", connectionId, range], queryFn: () => api.changes(connectionId.value, range.value), retry: false, refetchInterval });
-const overview = useQuery({ queryKey: ["overview", connectionId, range], queryFn: () => api.overview(connectionId.value, range.value), refetchInterval });
-const apiThresholdsQ = useQuery({ queryKey: ["api-thresholds", connectionId, props.apiId], queryFn: () => api.apiThresholds(connectionId.value, props.apiId), retry: false });
-const apiRulesQ = useQuery({ queryKey: ["rules", connectionId], queryFn: () => api.rules(connectionId.value), retry: false, refetchInterval });
+const codes = useQuery({ queryKey: ["status-codes", connectionId, props.apiId, range], queryFn: () => api.statusCodes(connectionId.value, props.apiId, range.value), enabled: hasConn, refetchInterval });
+const changesQ = useQuery({ queryKey: ["changes", connectionId, range], queryFn: () => api.changes(connectionId.value, range.value), enabled: hasConn, retry: false, refetchInterval });
+const overview = useQuery({ queryKey: ["overview", connectionId, range], queryFn: () => api.overview(connectionId.value, range.value), enabled: hasConn, refetchInterval });
+const apiThresholdsQ = useQuery({ queryKey: ["api-thresholds", connectionId, props.apiId], queryFn: () => api.apiThresholds(connectionId.value, props.apiId), enabled: hasConn, retry: false });
+const apiRulesQ = useQuery({ queryKey: ["rules", connectionId], queryFn: () => api.rules(connectionId.value), enabled: hasConn, retry: false, refetchInterval });
 const apiRulesCount = computed(() =>
   (apiRulesQ.data.value?.rules ?? []).filter((r) => r.enabled && (r.apiId === props.apiId || r.apiId === null)).length,
 );
-const maintenancesQ = useQuery({ queryKey: ["maintenances", connectionId], queryFn: () => api.maintenances(connectionId.value), retry: false, refetchInterval });
+const maintenancesQ = useQuery({ queryKey: ["maintenances", connectionId], queryFn: () => api.maintenances(connectionId.value), enabled: hasConn, retry: false, refetchInterval });
 const activeMaintenance = computed(() =>
   (maintenancesQ.data.value ?? []).find((m) => m.active && (m.apiId === null || m.apiId === props.apiId)),
 );
-const backendQ = useQuery({ queryKey: ["backend", connectionId, props.apiId, range], queryFn: () => api.backend(connectionId.value, props.apiId, range.value), retry: false, refetchInterval });
+const backendQ = useQuery({ queryKey: ["backend", connectionId, props.apiId, range], queryFn: () => api.backend(connectionId.value, props.apiId, range.value), enabled: hasConn, retry: false, refetchInterval });
 const requestsQ = useQuery({
   queryKey: ["requests", connectionId, props.apiId, range, reqStatus, opQuery],
   queryFn: () => api.requests(connectionId.value, { range: range.value, apiId: props.apiId, status: reqStatus.value, q: opQuery.value || undefined, limit: 80 }),
+  enabled: hasConn,
   refetchInterval,
 });
 
@@ -147,7 +151,8 @@ function inspectOperationErrors(op: string) {
     </div>
   </div>
 
-  <SkeletonBlock v-if="series.isPending.value" :rows="4" height="h-80" />
+  <NoConnectionState v-if="!connectionId" />
+  <SkeletonBlock v-else-if="series.isPending.value" :rows="4" height="h-80" />
   <div v-else-if="series.error.value" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
     Erreur: {{ series.error.value.message }}
   </div>

@@ -19,7 +19,7 @@ const open = computed({
 const q = useQuery({
   queryKey: computed(() => ["trace", connectionId.value, props.correlationId]),
   queryFn: () => api.trace(connectionId.value, props.correlationId!),
-  enabled: computed(() => Boolean(props.correlationId)),
+  enabled: computed(() => Boolean(connectionId.value && props.correlationId)),
   retry: false,
 });
 
@@ -83,6 +83,12 @@ const codeBadge = (code: number) =>
         </span>
         <span class="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-300">
           {{ q.data.value.request.apiId }}
+        </span>
+        <span
+          v-if="q.data.value.request.callerIp"
+          class="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+        >
+          IP {{ q.data.value.request.callerIp }}
         </span>
         <span class="ml-auto text-xs tabular-nums text-slate-500 dark:text-slate-400">
           {{ fmtTime(q.data.value.request.time) }}

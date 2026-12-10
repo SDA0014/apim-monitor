@@ -97,6 +97,13 @@ const tests = ref<Record<string, TestResult | "running">>({});
 function invalidate() {
   qc.invalidateQueries({ queryKey: ["admin-connections"] });
   qc.invalidateQueries({ queryKey: ["connections"] });
+  qc.invalidateQueries({ queryKey: ["thresholds"] });
+  qc.invalidateQueries({ queryKey: ["api-thresholds"] });
+  qc.invalidateQueries({ queryKey: ["overview"] });
+  qc.invalidateQueries({ queryKey: ["requests"] });
+  qc.invalidateQueries({ queryKey: ["api-timeseries"] });
+  qc.invalidateQueries({ queryKey: ["api-operations"] });
+  qc.invalidateQueries({ queryKey: ["consumers"] });
 }
 
 async function runTest(id: string) {
@@ -242,12 +249,33 @@ function historyDays(r: TestResult): string {
         @cancel="editing = null"
       />
 
-      <ul class="space-y-4">
+      <div v-if="!list.data.value.length && !editing" class="card-surface p-8 text-center">
+        <p class="text-sm font-medium text-slate-900 dark:text-white">Aucune connexion APIM configurée</p>
+        <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+          Ajoutez votre premier workspace Azure Log Analytics pour démarrer la supervision des API.
+        </p>
+        <button
+          type="button"
+          class="mt-4 rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-sky-500"
+          @click="((editing = 'new'), (formError = ''))"
+        >
+          Ajouter une connexion
+        </button>
+      </div>
+
+      <ul v-else class="space-y-4">
         <li v-for="c in list.data.value" :key="c.id" class="card-surface p-5">
           <div class="flex flex-wrap items-center gap-3">
             <strong class="text-slate-900 dark:text-white">{{ c.name }}</strong>
             <span class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-              {{ c.kind === "mock" ? "Démo" : "Log Analytics" }}
+              Log Analytics
+            </span>
+            <span
+              v-if="c.allowedIps?.length"
+              class="rounded bg-sky-100 px-2 py-0.5 text-xs font-medium text-sky-800 dark:bg-sky-950/60 dark:text-sky-300"
+              :title="c.allowedIps.join(', ')"
+            >
+              IP filtrées ({{ c.allowedIps.length }})
             </span>
             <span v-if="!c.enabled" class="rounded bg-slate-200 px-2 py-0.5 text-xs dark:bg-slate-700 dark:text-slate-200">Désactivée</span>
             <div class="ml-auto flex gap-2 text-xs">

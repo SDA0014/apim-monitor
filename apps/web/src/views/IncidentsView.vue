@@ -8,6 +8,7 @@ import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
 import SortHeader from "../components/table/SortHeader.vue";
 import KpiCard from "../components/ui/KpiCard.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { useRouteQuery, useSort } from "../composables/useRouteQuery";
 import { api } from "../lib/api";
@@ -24,13 +25,15 @@ const severity = useRouteQuery<"all" | "down" | "degraded">("severity", "all", [
 const q = useRouteQuery("q", "");
 const { state: sort, toggle } = useSort(["state", "api", "severity", "started", "duration"] as const, "state", "asc");
 
+const hasConn = computed(() => Boolean(connectionId.value));
 const { data, isPending, error } = useQuery({
   queryKey: ["incidents", connectionId],
   queryFn: () => api.incidents(connectionId.value),
+  enabled: hasConn,
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 
-const changesQ = useQuery({ queryKey: ["changes", connectionId, "7d"], queryFn: () => api.changes(connectionId.value, "7d"), retry: false });
+const changesQ = useQuery({ queryKey: ["changes", connectionId, "7d"], queryFn: () => api.changes(connectionId.value, "7d"), enabled: hasConn, retry: false });
 
 function beforeIncident(i: Incident) {
   if (i.apiId === SCOPE) return [];
@@ -125,7 +128,8 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
     </p>
   </div>
 
-  <SkeletonBlock v-if="isPending" :rows="4" height="h-64" />
+  <NoConnectionState v-if="!connectionId" />
+  <SkeletonBlock v-else-if="isPending" :rows="4" height="h-64" />
   <div v-else-if="error" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
     Erreur: {{ error.message }}
   </div>

@@ -17,6 +17,7 @@ const range = toRef(props, "range");
 const q = useQuery({
   queryKey: ["backend", connectionId, props.apiId, range],
   queryFn: () => api.backend(connectionId.value, props.apiId, props.range),
+  enabled: computed(() => Boolean(connectionId.value)),
   refetchInterval: computed(() => (livePaused.value ? false : 60_000)),
   retry: false,
 });

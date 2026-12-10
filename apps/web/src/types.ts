@@ -94,6 +94,7 @@ export type GatewayRequestLog = {
   backendTimeMs: number;
   gatewayTimeMs: number;
   correlationId: string;
+  callerIp?: string | null;
   errorSource: string | null;
   errorReason: string | null;
   errorMessage: string | null;
@@ -129,11 +130,12 @@ export type HealthThresholds = {
   sloTarget: number;
   errorCodes?: string[];
   ignoredCodes?: number[];
+  allowedIps?: string[];
   custom?: boolean;
   scope?: "default" | "connection" | "api";
 };
 
-export type ConnectionKind = "mock" | "loganalytics";
+export type ConnectionKind = "loganalytics";
 export type AuthMode = "host" | "service_principal";
 export type ConnectionOption = { id: string; name: string; kind: ConnectionKind };
 export type AdminConnection = {
@@ -148,6 +150,7 @@ export type AdminConnection = {
   hasSecret: boolean;
   enabled: boolean;
   builtin: boolean;
+  allowedIps?: string[];
   createdAt: string;
   updatedAt: string;
   lastTest: { at: string; ok: boolean; message: string } | null;
@@ -162,6 +165,7 @@ export type ConnectionInput = {
   tenantId?: string;
   clientId?: string;
   clientSecret?: string;
+  allowedIps?: string[];
 };
 export type TestResult = {
   ok: boolean;

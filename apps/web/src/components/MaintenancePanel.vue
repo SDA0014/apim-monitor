@@ -8,11 +8,12 @@ import Icon from "./layout/Icon.vue";
 const props = defineProps<{ connections: AdminConnection[] }>();
 const qc = useQueryClient();
 
-const selectedId = ref(props.connections[0]?.id ?? "demo");
+const selectedId = ref(props.connections[0]?.id ?? "");
 watch(
   () => props.connections,
   (list) => {
-    if (list.length && !list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
+    if (!list.length) selectedId.value = "";
+    else if (!list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
   },
 );
 
@@ -111,10 +112,16 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
           Suspend l'ouverture d'incidents et les notifications pendant une intervention planifiée, pour une API ou toute la connexion.
         </p>
       </div>
-      <select v-model="selectedId" aria-label="Connexion" class="input-surface h-8 px-2.5 text-xs font-medium">
+      <select v-if="connections.length" v-model="selectedId" aria-label="Connexion" class="input-surface h-8 px-2.5 text-xs font-medium">
         <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }}</option>
       </select>
     </div>
+
+    <p v-if="!connections.length" class="card-surface p-5 text-sm text-slate-500 dark:text-slate-400">
+      Aucune connexion APIM configurée. Ajoutez-en une dans l'onglet Connexions.
+    </p>
+
+    <template v-else>
 
     <form class="card-surface space-y-4 p-5" @submit.prevent="submitForm">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -149,7 +156,7 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
         </label>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
           Motif
-          <input v-model="form.reason" required maxlength="160" placeholder="MEP v2.4, maintenance base Snowflake…" :class="field" />
+          <input v-model="form.reason" required maxlength="160" placeholder="MEP v2.4, maintenance base SQL…" :class="field" />
         </label>
       </div>
 
@@ -207,5 +214,6 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
         </button>
       </li>
     </ul>
+    </template>
   </section>
 </template>

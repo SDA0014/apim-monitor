@@ -30,7 +30,7 @@ const q = useQuery({
       apiId: props.change!.apiId ?? props.change!.apiIds?.[0] ?? undefined,
       windowMin: windowMin.value,
     }),
-  enabled: computed(() => Boolean(props.change)),
+  enabled: computed(() => Boolean(connectionId.value && props.change)),
 });
 
 const chartEl = useTemplateRef<HTMLElement>("chartEl");

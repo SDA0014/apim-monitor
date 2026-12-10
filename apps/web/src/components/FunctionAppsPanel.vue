@@ -143,7 +143,7 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
         <h3 class="text-sm font-medium">{{ editing === "new" ? "Nouvelle Function App" : "Modifier la Function App" }}</h3>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
           Nom de la Function App
-          <input v-model="form.name" required maxlength="60" placeholder="func-snowflake-prd" :class="[field, 'font-mono']" />
+          <input v-model="form.name" required maxlength="60" placeholder="func-orders-prd" :class="[field, 'font-mono']" />
           <span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400">Tel qu'il apparaît dans Azure : sert à rattacher les déploiements du journal d'activité.</span>
         </label>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">

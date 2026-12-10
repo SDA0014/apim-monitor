@@ -3,16 +3,18 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { reactive, ref, watch } from "vue";
 import { admin, api } from "../lib/api";
 import type { AdminConnection } from "../types";
+import AllowedIpsConfig from "./AllowedIpsConfig.vue";
 import HttpCodesConfig from "./HttpCodesConfig.vue";
 
 const props = defineProps<{ connections: AdminConnection[] }>();
 const qc = useQueryClient();
 
-const selectedId = ref(props.connections[0]?.id ?? "demo");
+const selectedId = ref(props.connections[0]?.id ?? "");
 watch(
   () => props.connections,
   (list) => {
-    if (list.length && !list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
+    if (!list.length) selectedId.value = "";
+    else if (!list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
   },
 );
 
@@ -31,6 +33,7 @@ const form = reactive({
   sloPct: 99.9,
   errorCodes: ["5xx"] as string[],
   ignoredCodes: [] as number[],
+  allowedIps: [] as string[],
 });
 
 const savedMsg = ref("");
@@ -47,17 +50,20 @@ watch(
     form.sloPct = +(t.sloTarget * 100).toFixed(3);
     form.errorCodes = [...(t.errorCodes ?? ["5xx"])];
     form.ignoredCodes = [...(t.ignoredCodes ?? [])];
+    form.allowedIps = [...(t.allowedIps ?? [])];
   },
   { immediate: true },
 );
 
 const invalidate = () => {
   qc.invalidateQueries({ queryKey: ["thresholds", selectedId.value] });
+  qc.invalidateQueries({ queryKey: ["admin-connections"] });
   qc.invalidateQueries({ queryKey: ["api-thresholds"] });
   qc.invalidateQueries({ queryKey: ["overview"] });
   qc.invalidateQueries({ queryKey: ["requests"] });
   qc.invalidateQueries({ queryKey: ["api-timeseries"] });
   qc.invalidateQueries({ queryKey: ["api-operations"] });
+  qc.invalidateQueries({ queryKey: ["consumers"] });
 };
 
 const save = useMutation({
@@ -70,6 +76,7 @@ const save = useMutation({
       sloTarget: form.sloPct / 100,
       errorCodes: form.errorCodes,
       ignoredCodes: form.ignoredCodes,
+      allowedIps: form.allowedIps,
     }),
   onSuccess: () => {
     errorMsg.value = "";
@@ -107,12 +114,16 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
           Personnalise les règles qui déclenchent les états Dégradée / En panne et l'objectif de disponibilité affiché sur la Vue d'ensemble.
         </p>
       </div>
-      <select v-model="selectedId" aria-label="Connexion à configurer" class="input-surface h-9 px-3 text-sm font-medium">
+      <select v-if="connections.length" v-model="selectedId" aria-label="Connexion à configurer" class="input-surface h-9 px-3 text-sm font-medium">
         <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }}</option>
       </select>
     </div>
 
-    <form class="card-surface space-y-4 p-5" @submit.prevent="save.mutate()">
+    <p v-if="!connections.length" class="card-surface p-5 text-sm text-slate-500 dark:text-slate-400">
+      Aucune connexion APIM configurée. Ajoutez-en une dans l'onglet Connexions.
+    </p>
+
+    <form v-else class="card-surface space-y-4 p-5" @submit.prevent="save.mutate()">
       <div class="flex items-center justify-between">
         <span class="text-xs font-medium text-slate-500 dark:text-slate-400">
           Configuration active :
@@ -153,6 +164,8 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
       </div>
 
       <HttpCodesConfig v-model:error-codes="form.errorCodes" v-model:ignored-codes="form.ignoredCodes" />
+
+      <AllowedIpsConfig v-model:allowed-ips="form.allowedIps" />
 
       <p v-if="errorMsg" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ errorMsg }}</p>
       <p v-if="savedMsg" class="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">{{ savedMsg }}</p>

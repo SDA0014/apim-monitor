@@ -5,6 +5,7 @@ import { toChangeEvents } from "../changes.js";
 import { HttpError } from "../errors.js";
 import { BASELINE_OFFSET_MIN, computeHealth, DEFAULT_THRESHOLDS, HEALTH_WINDOW_MIN, MIN_BASELINE_REQUESTS, OP_HEALTH_WINDOW_MIN, type HealthThresholds } from "../health.js";
 import { isClient4xxCode, isErrorCode, isIgnoredCode, kqlClient4xxCondition, kqlErrorCondition } from "../httpCodes.js";
+import { kqlAllowedIpCondition, kqlPerApiIpAllowedExpr, matchesAllowedIp } from "../ipFilter.js";
 import { RANGE_KQL } from "../ranges.js";
 import type {
   ApiSummary,
@@ -70,6 +71,7 @@ export class LogAnalyticsService implements MetricsService {
     // Workspace du journal d'activité, s'il diffère de celui des logs APIM.
     private activityWorkspaceId: string | null = null,
     private getThresholds: (apiId?: string) => HealthThresholds = () => DEFAULT_THRESHOLDS,
+    private listApiIpOverrides: () => { apiId: string; allowedIps: string[] }[] = () => [],
   ) {
     this.client = new LogsQueryClient(credential);
   }
@@ -111,25 +113,30 @@ export class LogAnalyticsService implements MetricsService {
     const W = HEALTH_WINDOW_MIN;
     const OFF = BASELINE_OFFSET_MIN;
     const sparkBin = SPARK_BIN[range];
+    const ipExpr = kqlPerApiIpAllowedExpr(this.getThresholds().allowedIps ?? [], this.listApiIpOverrides());
+    const ipFilter = ipExpr ? `| where ${ipExpr}` : "";
 
     const [rows, codeRows, recentRows, recentCodeRows, recentOpRows, sparkRows] = await Promise.all([
       this.query(`
         ApiManagementGatewayLogs
         | where TimeGenerated > ago(${ago})
         ${NORM}
+        ${ipFilter}
         | summarize ${AGG_LATENCY} by ApiId
         | order by requests desc`),
-      // Répartition par code HTTP pour appliquer errorCodes / ignoredCodes par API.
+      // Répartition par code HTTP pour appliquer errorCodes / ignoredCodes / allowedIps par API.
       this.query(`
         ApiManagementGatewayLogs
         | where TimeGenerated > ago(${ago})
         ${NORM}
+        ${ipFilter}
         | summarize n = count() by ApiId, ResponseCode`),
       // Fenêtre récente + même fenêtre la veille (référence pour détecter chute de trafic et silence).
       this.query(`
         ApiManagementGatewayLogs
         | where TimeGenerated > ago(${W}m) or TimeGenerated between (ago(${OFF + W}m) .. ago(${OFF}m))
         ${NORM}
+        ${ipFilter}
         | extend recent = TimeGenerated > ago(${W}m)
         | summarize requests = countif(recent),
                     p95 = percentile(iff(recent, todouble(TotalTime), double(null)), 95),
@@ -139,12 +146,14 @@ export class LogAnalyticsService implements MetricsService {
         ApiManagementGatewayLogs
         | where TimeGenerated > ago(${W}m)
         ${NORM}
+        ${ipFilter}
         | summarize n = count() by ApiId, ResponseCode`),
       // Santé par opération sur 15 min pour détecter une route isolée en erreur dans une API saine.
       this.query(`
         ApiManagementGatewayLogs
         | where TimeGenerated > ago(${OP_HEALTH_WINDOW_MIN}m)
         ${NORM}
+        ${ipFilter}
         | extend Op = strcat(Method, " ", iff(isempty(OperationId), "(non résolue)", OperationId))
         | summarize n = count() by ApiId, Op, ResponseCode`).catch(() => []),
       // Mini-courbe de volume par API sur la plage choisie (tolère une table vide).
@@ -152,6 +161,7 @@ export class LogAnalyticsService implements MetricsService {
         ApiManagementGatewayLogs
         | where TimeGenerated > ago(${ago})
         ${NORM}
+        ${ipFilter}
         | summarize n = count() by ApiId, bin(TimeGenerated, ${sparkBin})
         | order by TimeGenerated asc`).catch(() => []),
     ]);
@@ -265,11 +275,13 @@ export class LogAnalyticsService implements MetricsService {
     this.checkApiId(apiId);
     const { ago, bin } = RANGE_KQL[range];
     const th = this.getThresholds(apiId);
+    const ipCond = kqlAllowedIpCondition(th.allowedIps);
     const rows = await this.query(`
       ApiManagementGatewayLogs
       | where TimeGenerated > ago(${ago})
       ${NORM}
       | where ApiId == "${apiId}"
+      ${ipCond ? `| where ${ipCond}` : ""}
       | summarize ${aggWithCodes(th)} by bin(TimeGenerated, ${bin})
       | order by TimeGenerated asc`);
     return rows.map((r) => {
@@ -291,6 +303,7 @@ export class LogAnalyticsService implements MetricsService {
     this.checkApiId(apiId);
     const { ago, bin } = RANGE_KQL[range];
     const th = this.getThresholds(apiId);
+    const ipCond = kqlAllowedIpCondition(th.allowedIps);
     const off = offsetDays === 1 ? "1d" : "7d";
     const shiftMs = offsetDays * 86_400_000;
     const rows = await this.query(
@@ -299,6 +312,7 @@ export class LogAnalyticsService implements MetricsService {
       | where TimeGenerated > (ago(${off}) - ${ago}) and TimeGenerated <= ago(${off})
       ${NORM}
       | where ApiId == "${apiId}"
+      ${ipCond ? `| where ${ipCond}` : ""}
       | summarize ${aggWithCodes(th)} by bin(TimeGenerated, ${bin})
       | order by TimeGenerated asc`,
       "P15D",
@@ -322,11 +336,15 @@ export class LogAnalyticsService implements MetricsService {
     if (apiId) this.checkApiId(apiId);
     const { ago } = RANGE_KQL[range];
     const th = this.getThresholds(apiId);
+    const ipExpr = apiId
+      ? kqlAllowedIpCondition(th.allowedIps)
+      : kqlPerApiIpAllowedExpr(this.getThresholds().allowedIps ?? [], this.listApiIpOverrides());
     const rows = await this.query(`
       ApiManagementGatewayLogs
       | where TimeGenerated > ago(${ago})
       ${NORM}
       ${apiId ? `| where ApiId == "${apiId}"` : ""}
+      ${ipExpr ? `| where ${ipExpr}` : ""}
       | extend Sub = iff(isempty(ApimSubscriptionId), "(sans abonnement)", ApimSubscriptionId)
       | summarize requests = count(),
                   errors4xx = countif(${kqlClient4xxCondition(th)}),
@@ -378,11 +396,13 @@ export class LogAnalyticsService implements MetricsService {
     this.checkApiId(apiId);
     const { ago } = RANGE_KQL[range];
     const th = this.getThresholds(apiId);
+    const ipCond = kqlAllowedIpCondition(th.allowedIps);
     const rows = await this.query(`
       ApiManagementGatewayLogs
       | where TimeGenerated > ago(${ago})
       ${NORM}
       | where ApiId == "${apiId}"
+      ${ipCond ? `| where ${ipCond}` : ""}
       | extend Op = strcat(Method, " ", iff(isempty(OperationId), "(non résolue)", OperationId))
       | summarize ${aggWithCodes(th)} by Op
       | order by errors desc, requests desc`);
@@ -404,11 +424,13 @@ export class LogAnalyticsService implements MetricsService {
   async statusCodes(apiId: string, range: Range): Promise<StatusCount[]> {
     this.checkApiId(apiId);
     const { ago } = RANGE_KQL[range];
+    const ipCond = kqlAllowedIpCondition(this.getThresholds(apiId).allowedIps);
     const rows = await this.query(`
       ApiManagementGatewayLogs
       | where TimeGenerated > ago(${ago})
       ${NORM}
       | where ApiId == "${apiId}"
+      ${ipCond ? `| where ${ipCond}` : ""}
       | summarize n = count() by ResponseCode
       | order by ResponseCode asc`);
     return rows.map((r) => {
@@ -433,11 +455,16 @@ export class LogAnalyticsService implements MetricsService {
     else if (status === "4xx") clauses.push(`(ResponseCode >= 400 and ResponseCode < 500${notIgnored})`);
     else if (status === "slow") clauses.push(`TotalTime >= 1000`);
 
+    const ipExpr = filter.apiId
+      ? kqlAllowedIpCondition(th.allowedIps)
+      : kqlPerApiIpAllowedExpr(this.getThresholds().allowedIps ?? [], this.listApiIpOverrides());
+    const ipWhere = ipExpr ? `| where ${ipExpr}` : "";
+
     let searchClause = "";
     if (filter.q) {
       const q = filter.q.trim();
       if (!SAFE_SEARCH.test(q)) throw new HttpError(400, "Critère de recherche invalide");
-      searchClause = `| where CorrelationId has "${q}" or OperationId has "${q}" or ApiId has "${q}"`;
+      searchClause = `| where CorrelationId has "${q}" or OperationId has "${q}" or ApiId has "${q}" or CallerIpAddress has "${q}"`;
     }
 
     const limit = Math.min(200, Math.max(1, filter.limit ?? 100));
@@ -446,16 +473,17 @@ export class LogAnalyticsService implements MetricsService {
       | where ${clauses.join(" and ")}
       ${NORM}
       ${filter.apiId ? `| where ApiId == "${filter.apiId}"` : ""}
+      ${ipWhere}
       ${searchClause}
       | extend BackendMs = tolong(coalesce(BackendTime, 0))
       | extend GatewayMs = tolong(max_of(0.0, todouble(TotalTime) - todouble(BackendMs)))
-      | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, LastErrorSource, LastErrorReason, LastErrorMessage
+      | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, CallerIpAddress, LastErrorSource, LastErrorReason, LastErrorMessage
       | order by TimeGenerated desc
       | take ${limit}`);
 
     const mapped = rows.map((r) => {
-      const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, correlationId, errSource, errReason, errMsg] =
-        r as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null];
+      const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, correlationId, callerIp, errSource, errReason, errMsg] =
+        r as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null, string | null];
       return {
         time: new Date(time).toISOString(),
         apiId,
@@ -467,14 +495,17 @@ export class LogAnalyticsService implements MetricsService {
         backendTimeMs: Math.round(num(backendTimeMs)),
         gatewayTimeMs: Math.round(num(gatewayTimeMs)),
         correlationId: String(correlationId ?? ""),
+        callerIp: callerIp && String(callerIp).trim() ? String(callerIp).trim() : null,
         errorSource: errSource ? String(errSource) : null,
         errorReason: errReason ? String(errReason) : null,
         errorMessage: errMsg ? String(errMsg).slice(0, 240) : null,
       };
     });
-    if (filter.apiId || status === "all" || status === "slow") return mapped;
+    if (filter.apiId) return mapped;
     return mapped.filter((item) => {
       const apiTh = this.getThresholds(item.apiId);
+      if (!matchesAllowedIp(item.callerIp, apiTh.allowedIps)) return false;
+      if (status === "all" || status === "slow") return true;
       if (status === "errors") return isErrorCode(item.responseCode, apiTh) || isClient4xxCode(item.responseCode, apiTh);
       if (status === "5xx") return item.responseCode >= 500 && !isIgnoredCode(item.responseCode, apiTh);
       if (status === "4xx") return item.responseCode >= 400 && item.responseCode < 500 && !isIgnoredCode(item.responseCode, apiTh);
@@ -492,7 +523,7 @@ export class LogAnalyticsService implements MetricsService {
        ${NORM}
        | extend BackendMs = tolong(coalesce(BackendTime, 0))
        | extend GatewayMs = tolong(max_of(0.0, todouble(TotalTime) - todouble(BackendMs)))
-       | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, LastErrorSource, LastErrorReason, LastErrorMessage
+       | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, CallerIpAddress, LastErrorSource, LastErrorReason, LastErrorMessage
        | take 1`,
       "P7D",
     );
@@ -502,8 +533,8 @@ export class LogAnalyticsService implements MetricsService {
       return { correlationId, found: false, request: null, spans: [], exceptions: [], linkedApps: apps.map((a) => a.name) };
     }
 
-    const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, corr, errSource, errReason, errMsg] =
-      row as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null];
+    const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, corr, callerIp, errSource, errReason, errMsg] =
+      row as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null, string | null];
 
     const reqLog: GatewayRequestLog = {
       time: new Date(time).toISOString(),
@@ -516,6 +547,7 @@ export class LogAnalyticsService implements MetricsService {
       backendTimeMs: Math.round(num(backendTimeMs)),
       gatewayTimeMs: Math.round(num(gatewayTimeMs)),
       correlationId: String(corr ?? correlationId),
+      callerIp: callerIp && String(callerIp).trim() ? String(callerIp).trim() : null,
       errorSource: errSource ? String(errSource) : null,
       errorReason: errReason ? String(errReason) : null,
       errorMessage: errMsg ? String(errMsg).slice(0, 240) : null,

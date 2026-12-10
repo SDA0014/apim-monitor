@@ -22,7 +22,7 @@ const open = computed({
 const q = useQuery({
   queryKey: computed(() => ["incident-report", connectionId.value, props.incidentId]),
   queryFn: () => api.incidentReport(connectionId.value, props.incidentId!),
-  enabled: computed(() => Boolean(props.incidentId)),
+  enabled: computed(() => Boolean(connectionId.value && props.incidentId)),
 });
 
 const copied = ref(false);

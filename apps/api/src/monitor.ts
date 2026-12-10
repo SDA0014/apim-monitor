@@ -100,7 +100,7 @@ export class Monitor {
     this.running = true;
     try {
       const { repo, incidents, cfg } = this.deps;
-      const monitored = repo.list().filter((c) => c.enabled && (c.kind !== "mock" || cfg.includeMock));
+      const monitored = repo.list().filter((c) => c.enabled);
       const ids = new Set(monitored.map((c) => c.id));
 
       // Incident ouvert sur une connexion désactivée ou ne relevant plus de la surveillance: on le clôt

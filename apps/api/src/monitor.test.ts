@@ -38,12 +38,12 @@ import {
 import { resolvePrincipal, SESSION_COOKIE } from "./auth.js";
 import { computeHealth, DEFAULT_THRESHOLDS } from "./health.js";
 import { isClient4xxCode, isErrorCode, isIgnoredCode, kqlClient4xxCondition, kqlErrorCondition, matchesCodeToken } from "./httpCodes.js";
+import { extractCallerIp, isValidIpEntry, kqlAllowedIpCondition, kqlPerApiIpAllowedExpr, matchesAllowedIp, normalizeIpEntry, normalizeIpList } from "./ipFilter.js";
 import { MaintenanceRepo } from "./maintenances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { adminRoutes } from "./routes/admin.js";
 import { evaluateRule } from "./ruleEngine.js";
 import { WatchRuleRepo } from "./rules.js";
-import { MockService } from "./services/mock.service.js";
 import { MetricsRegistry } from "./services/registry.js";
 import { SsoSettingsRepo } from "./ssoSettings.js";
 import { ThresholdRepo } from "./thresholds.js";
@@ -204,21 +204,12 @@ describe("Monitor", () => {
     assert.equal(s.events.at(-1)!.type, "resolved");
   });
 
-  it("ne surveille pas la connexion de démo par défaut", async () => {
-    const s = setup();
-    const demoCalls: string[] = [];
-    const monitor = new Monitor({
-      repo: s.repo,
-      incidents: s.incidents,
-      registry: { get: (id) => (demoCalls.push(id), undefined) },
-      notifier: { notify: async () => {}, notifyChange: async () => {} },
-      changesSeen: new ChangeSeenRepo(s.db),
-      functionApps: new FunctionAppRepo(s.db),
-      cfg: { confirmChecks: 2, resolveChecks: 3, sourceFailureChecks: 3, includeMock: false, changesCheckMs: 0 },
-      log: { info: () => {}, warn: () => {}, error: () => {} },
-    });
-    await monitor.tick();
-    assert.ok(!demoCalls.includes("demo"));
+  it("une base neuve démarre vierge (aucune connexion, Function App, règle ni incident)", () => {
+    const db = openDb(":memory:");
+    assert.equal(new ConnectionRepo(db, randomBytes(32)).list().length, 0);
+    assert.equal(new IncidentRepo(db).listOpen().length, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM function_apps").get() as { n: number }).n, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM watch_rules").get() as { n: number }).n, 0);
   });
 
   it("clôt sans notifier les incidents d'une connexion désactivée", async () => {
@@ -379,8 +370,8 @@ describe("parseResourceId", () => {
     assert.deepEqual(r, { resourceType: "function_app", resource: "func-core-prd", slot: "staging", apiId: null });
   });
   it("API APIM, sans le suffixe de révision", () => {
-    const r = parseResourceId("/subscriptions/s/resourceGroups/rg/providers/Microsoft.ApiManagement/service/apim-prd/apis/gl-api;rev=2");
-    assert.deepEqual(r, { resourceType: "apim", resource: "apim-prd", slot: null, apiId: "gl-api" });
+    const r = parseResourceId("/subscriptions/s/resourceGroups/rg/providers/Microsoft.ApiManagement/service/apim-prd/apis/orders-api;rev=2");
+    assert.deepEqual(r, { resourceType: "apim", resource: "apim-prd", slot: null, apiId: "orders-api" });
   });
   it("ressource inconnue", () => assert.equal(parseResourceId("/subscriptions/s/providers/Microsoft.Sql/servers/x"), null));
 });
@@ -561,12 +552,12 @@ describe("Teams: changements", () => {
 // --- Function Apps -----------------------------------------------------------------------------
 
 describe("Function Apps", () => {
-  const RID = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-prd/providers/microsoft.insights/components/func-snowflake-prd";
+  const RID = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-prd/providers/microsoft.insights/components/func-orders-prd";
 
   it("valide l'identifiant de ressource Application Insights", () => {
     assert.ok(APP_INSIGHTS_RESOURCE_ID.test(RID));
     assert.ok(APP_INSIGHTS_RESOURCE_ID.test(RID.replace("microsoft.insights", "Microsoft.Insights")), "insensible à la casse");
-    assert.ok(!APP_INSIGHTS_RESOURCE_ID.test("func-snowflake-prd"));
+    assert.ok(!APP_INSIGHTS_RESOURCE_ID.test("func-orders-prd"));
     assert.ok(!APP_INSIGHTS_RESOURCE_ID.test(RID.replace("components", "workspaces")));
     assert.ok(!APP_INSIGHTS_RESOURCE_ID.test(RID + "/../../x"));
   });
@@ -591,11 +582,6 @@ describe("Function Apps", () => {
     repo.create(s.conn.id, { name: "func-a", resourceId: RID, apiIds: [] });
     s.repo.remove(s.conn.id);
     assert.equal(repo.list(s.conn.id).length, 0);
-  });
-
-  it("la connexion de démo est livrée avec ses Function Apps fictives", () => {
-    const s = setup();
-    assert.ok(new FunctionAppRepo(s.db).list("demo").length >= 3);
   });
 });
 
@@ -729,43 +715,59 @@ describe("Seuils configurables & SLO", () => {
   });
 });
 
-describe("Mode Démo enrichi (requests, trace, incidents)", () => {
-  it("génère des requêtes filtrables et reconstitue une trace bout-en-bout", async () => {
-    const mock = new MockService();
-    const ov = await mock.overview("1h");
-    assert.ok(ov.length >= 3);
-    assert.ok(ov[0]!.sparkline.length > 0);
-    assert.ok(ov[0]!.availability >= 0 && ov[0]!.availability <= 1);
-
-    const errs = await mock.requests("1h", { status: "5xx" });
-    assert.ok(errs.length > 0);
-    assert.ok(errs.every((r) => r.responseCode >= 500));
-
-    const trace = await mock.trace(errs[0]!.correlationId, [{ name: "func-documents-prd", resourceId: "r" }]);
-    assert.equal(trace.found, true);
-    assert.ok(trace.spans.length >= 2);
-  });
-
-  it("fournit des incidents de démonstration réalistes sans toucher SQLite", () => {
-    const mock = new MockService();
-    const incs = mock.demoIncidents();
-    assert.ok(incs.some((i) => i.resolvedAt === null));
-    assert.ok(incs.some((i) => i.resolvedAt !== null));
-  });
-});
-
 describe("Règles d'événements personnalisées", () => {
-  it("WatchRuleRepo: seed démo, CRUD, recordEval et recordEvent", () => {
+  const stubMetrics = (): MetricsService =>
+    ({
+      overview: async () => [{ apiId: "orders-api", health: "ok", healthReason: null, requests: 100, errors4xx: 0, errors: 5, errorRate: 0.05, availability: 0.95, p50Ms: 50, p95Ms: 180, p99Ms: 300, backendP95Ms: 160, gatewayP95Ms: 20, trafficDelta: null, sparkline: [] }],
+      statusCodes: async () => [{ code: 200, count: 95 }, { code: 503, count: 5 }],
+      operations: async () => [{ operation: "GET GetOrder", requests: 100, errors4xx: 0, errors: 5, errorRate: 0.05, p95Ms: 900 }],
+      changes: async () => ({
+        available: true,
+        events: [
+          {
+            id: "chg-fail-1",
+            time: new Date().toISOString(),
+            kind: "deployment",
+            status: "failed",
+            resourceType: "function_app",
+            resource: "func-orders-prd",
+            slot: null,
+            apiId: null,
+            operation: "MICROSOFT.WEB/SITES/SOURCECONTROLS/WRITE",
+          },
+        ],
+      }),
+      backend: async () => [
+        {
+          name: "func-orders-prd",
+          ok: true,
+          requests: 100,
+          failed: 4,
+          failureRate: 0.04,
+          p95Ms: 200,
+          instances: 2,
+          hostStarts: 2,
+          exceptions: 3,
+          topExceptions: [{ type: "System.TimeoutException", count: 3, lastAt: new Date().toISOString(), where: "Run" }],
+          topFunctions: [],
+          topDependencies: [{ name: "PDF Renderer", type: "HTTP", target: "pdf.internal", count: 50, failed: 3, p95Ms: 400 }],
+          hostEvents: [],
+          series: [],
+        },
+      ],
+    }) as unknown as MetricsService;
+
+  it("WatchRuleRepo: CRUD, recordEval et recordEvent", () => {
     const s = setup();
     const repo = new WatchRuleRepo(s.db);
-    assert.ok(repo.list("demo").length >= 5);
+    assert.equal(repo.list(s.conn.id).length, 0);
 
     const created = repo.create(s.conn.id, {
       name: "Pic 401",
       family: "apim",
       metric: "status_code",
       target: "401",
-      apiId: "gl-api",
+      apiId: "orders-api",
       threshold: 5,
       windowRange: "1h",
       severity: "degraded",
@@ -790,37 +792,72 @@ describe("Règles d'événements personnalisées", () => {
 
   it("evaluateRule évalue les 3 familles (APIM, Backend, Activité Azure)", async () => {
     const s = setup();
-    const apps = new FunctionAppRepo(s.db).list("demo");
-    const mock = new MockService();
+    const appRepo = new FunctionAppRepo(s.db);
+    const apps = [
+      appRepo.create(s.conn.id, {
+        name: "func-orders-prd",
+        resourceId: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/microsoft.insights/components/func-orders-prd",
+        apiIds: ["orders-api"],
+      }),
+    ];
+    const svc = stubMetrics();
     const ruleRepo = new WatchRuleRepo(s.db);
-    const demoRules = ruleRepo.list("demo");
 
-    // backend dependency_failures (PDF Renderer) -> déclenchée
-    const depRule = demoRules.find((r) => r.id === "demo-rule-1")!;
-    const depRes = await evaluateRule(depRule, mock, apps);
+    const depRule = ruleRepo.create(s.conn.id, {
+      name: "Échecs PDF Renderer",
+      family: "backend",
+      metric: "dependency_failures",
+      target: "PDF Renderer",
+      apiId: "orders-api",
+      threshold: 1,
+      windowRange: "1h",
+      severity: "down",
+      notifyTeams: true,
+      enabled: true,
+    });
+    const depRes = await evaluateRule(depRule, svc, apps);
     assert.equal(depRes.triggered, true);
     assert.ok(depRes.value >= 1);
 
-    // apim status_code (5xx sur p-le-dev-documents-locataires) -> déclenchée
-    const codeRule = demoRules.find((r) => r.id === "demo-rule-3")!;
-    const codeRes = await evaluateRule(codeRule, mock, apps);
+    const codeRule = ruleRepo.create(s.conn.id, {
+      name: "Codes 5xx",
+      family: "apim",
+      metric: "status_code",
+      target: "5xx",
+      apiId: "orders-api",
+      threshold: 1,
+      windowRange: "1h",
+      severity: "degraded",
+      notifyTeams: true,
+      enabled: true,
+    });
+    const codeRes = await evaluateRule(codeRule, svc, apps);
     assert.equal(codeRes.triggered, true);
 
-    // activity failed_change sur 7d -> déclenchée
-    const actRule = demoRules.find((r) => r.id === "demo-rule-4")!;
-    const actRes = await evaluateRule(actRule, mock, apps);
+    const actRule = ruleRepo.create(s.conn.id, {
+      name: "Déploiement en échec",
+      family: "activity",
+      metric: "failed_change",
+      target: null,
+      apiId: null,
+      threshold: 1,
+      windowRange: "7d",
+      severity: "down",
+      notifyTeams: true,
+      enabled: true,
+    });
+    const actRes = await evaluateRule(actRule, svc, apps);
     assert.equal(actRes.triggered, true);
 
-    // backend exception_type inexistant -> non déclenchée
     const noneRule = { ...depRule, metric: "exception_type" as const, target: "InexistantException", threshold: 1 };
-    const noneRes = await evaluateRule(noneRule, mock, apps);
+    const noneRes = await evaluateRule(noneRule, svc, apps);
     assert.equal(noneRes.triggered, false);
   });
 
   it("Monitor évalue les règles et ne notifie qu'à la transition false -> true", async () => {
     const s = setup();
     const ruleRepo = new WatchRuleRepo(s.db);
-    const rule = ruleRepo.create(s.conn.id, {
+    ruleRepo.create(s.conn.id, {
       name: "Déploiement en échec",
       family: "activity",
       metric: "failed_change",
@@ -833,11 +870,11 @@ describe("Règles d'événements personnalisées", () => {
       enabled: true,
     });
     const notices: RuleNotice[] = [];
-    const mock = new MockService();
+    const svc = stubMetrics();
     const monitor = new Monitor({
       repo: s.repo,
       incidents: s.incidents,
-      registry: { get: () => mock },
+      registry: { get: () => svc },
       notifier: { notify: async () => {}, notifyChange: async () => {}, notifyRule: async (n) => void notices.push(n) },
       changesSeen: new ChangeSeenRepo(s.db),
       functionApps: new FunctionAppRepo(s.db),
@@ -862,19 +899,19 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     const maint = new MaintenanceRepo(s.db);
     const now = Date.now();
     maint.create(s.conn.id, {
-      apiId: "gl-api",
+      apiId: "orders-api",
       reason: "MEP planifiée",
       startsAt: new Date(now - 5 * 60_000).toISOString(),
       endsAt: new Date(now + 25 * 60_000).toISOString(),
     });
-    assert.ok(maint.activeFor(s.conn.id, "gl-api"));
+    assert.ok(maint.activeFor(s.conn.id, "orders-api"));
     assert.equal(maint.activeFor(s.conn.id, "autre-api"), undefined);
 
     const events: NotifyEvent[] = [];
     const monitor = new Monitor({
       repo: s.repo,
       incidents: s.incidents,
-      registry: { get: () => ({ overview: async () => [{ apiId: "gl-api", health: "down", healthReason: "errors" }], changes: async () => ({ available: true, events: [] }) }) as unknown as MetricsService },
+      registry: { get: () => ({ overview: async () => [{ apiId: "orders-api", health: "down", healthReason: "errors" }], changes: async () => ({ available: true, events: [] }) }) as unknown as MetricsService },
       notifier: { notify: async (e) => void events.push(e), notifyChange: async () => {} },
       changesSeen: new ChangeSeenRepo(s.db),
       functionApps: new FunctionAppRepo(s.db),
@@ -898,20 +935,20 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     const calls: { url: string; body: string }[] = [];
     const db = openDb(":memory:");
     const channels = new ChannelRepo(db, randomBytes(32));
-    channels.create({ name: "Slack GL", kind: "slack", url: "https://hooks.slack.com/services/A/B/C", minSeverity: "degraded", enabled: true, notifyChanges: false, apiFilter: ["gl-api"] }, "hooks.slack.com");
-    channels.create({ name: "Webhook Docs", kind: "webhook", url: "https://tickets.exemple.com/hook", minSeverity: "degraded", enabled: true, notifyChanges: false, apiFilter: ["p-le-dev-documents-locataires"] }, "tickets.exemple.com");
+    channels.create({ name: "Slack Orders", kind: "slack", url: "https://hooks.slack.com/services/A/B/C", minSeverity: "degraded", enabled: true, notifyChanges: false, apiFilter: ["orders-api"] }, "hooks.slack.com");
+    channels.create({ name: "Webhook Billing", kind: "webhook", url: "https://tickets.exemple.com/hook", minSeverity: "degraded", enabled: true, notifyChanges: false, apiFilter: ["billing-api"] }, "tickets.exemple.com");
 
     const fetchImpl = (async (u: URL, init: RequestInit) => (calls.push({ url: String(u), body: String(init.body) }), new Response(null, { status: 200 }))) as unknown as typeof fetch;
     const notifier = new TeamsNotifier(channels, { publicUrl: "https://app", allowedHosts: DEFAULT_ALLOWED_HOSTS, fetchImpl, retryDelaysMs: [] });
 
-    await notifier.notify({ type: "opened", connectionId: "c1", connectionName: "Prod", apiId: "gl-api", health: "down", reason: "errors", startedAt: new Date().toISOString() });
+    await notifier.notify({ type: "opened", connectionId: "c1", connectionName: "Prod", apiId: "orders-api", health: "down", reason: "errors", startedAt: new Date().toISOString() });
     assert.equal(calls.length, 1);
     assert.match(calls[0]!.url, /hooks\.slack\.com/);
-    assert.match(calls[0]!.body, /gl-api/);
+    assert.match(calls[0]!.body, /orders-api/);
 
-    const slackP = buildSlackPayload({ type: "opened", connectionId: "c1", connectionName: "Prod", apiId: "gl-api", health: "down", reason: "errors", startedAt: new Date().toISOString() }, "https://app");
-    assert.match(slackP.text, /gl-api/);
-    const whP = buildWebhookPayload({ type: "opened", connectionId: "c1", connectionName: "Prod", apiId: "gl-api", health: "down", reason: "errors", startedAt: new Date().toISOString() }, "https://app");
+    const slackP = buildSlackPayload({ type: "opened", connectionId: "c1", connectionName: "Prod", apiId: "orders-api", health: "down", reason: "errors", startedAt: new Date().toISOString() }, "https://app");
+    assert.match(slackP.text, /orders-api/);
+    const whP = buildWebhookPayload({ type: "opened", connectionId: "c1", connectionName: "Prod", apiId: "orders-api", health: "down", reason: "errors", startedAt: new Date().toISOString() }, "https://app");
     assert.equal(whP.source, "apim-monitor");
   });
 
@@ -932,29 +969,26 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     assert.equal(v?.user, "bob@exemple.fr");
   });
 
-  it("ThresholdRepo gère les seuils par API (héritage connexion, surcharge, reset) et MockService les applique", async () => {
+  it("ThresholdRepo gère les seuils par API (héritage connexion, surcharge, reset)", () => {
     const s = setup();
     const repo = new ThresholdRepo(s.db);
     repo.set(s.conn.id, { ...DEFAULT_THRESHOLDS, degradedP95Ms: 900 });
 
-    const inherited = repo.getForApi(s.conn.id, "gl-api");
+    const inherited = repo.getForApi(s.conn.id, "orders-api");
     assert.equal(inherited.custom, false);
     assert.equal(inherited.scope, "connection");
     assert.equal(inherited.degradedP95Ms, 900);
 
-    const override = repo.setForApi(s.conn.id, "gl-api", { ...DEFAULT_THRESHOLDS, degradedP95Ms: 200 });
+    const override = repo.setForApi(s.conn.id, "orders-api", { ...DEFAULT_THRESHOLDS, degradedP95Ms: 200 });
     assert.equal(override.custom, true);
     assert.equal(override.scope, "api");
-    assert.equal(repo.getForApi(s.conn.id, "gl-api").degradedP95Ms, 200);
+    assert.equal(repo.getForApi(s.conn.id, "orders-api").degradedP95Ms, 200);
     assert.equal(repo.getForApi(s.conn.id, "autre-api").degradedP95Ms, 900);
 
-    const mock = new MockService(false, (apiId) => (apiId ? repo.getForApi(s.conn.id, apiId) : repo.get(s.conn.id)));
-    const ov = await mock.overview("24h");
-    const gl = ov.find((a) => a.apiId === "gl-api")!;
-    assert.equal(gl.health, "degraded");
-    assert.equal(gl.healthReason, "latency");
+    assert.equal(computeHealth({ requests: 100, errors: 0, p95Ms: 300 }, repo.getForApi(s.conn.id, "orders-api")).health, "degraded");
+    assert.equal(computeHealth({ requests: 100, errors: 0, p95Ms: 300 }, repo.getForApi(s.conn.id, "autre-api")).health, "ok");
 
-    const afterReset = repo.resetForApi(s.conn.id, "gl-api");
+    const afterReset = repo.resetForApi(s.conn.id, "orders-api");
     assert.equal(afterReset.custom, false);
     assert.equal(afterReset.degradedP95Ms, 900);
   });
@@ -987,7 +1021,7 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     assert.match(kql4xx, /ResponseCode !in \(404\)/);
   });
 
-  it("ThresholdRepo persiste errorCodes/ignoredCodes et MockService les applique", async () => {
+  it("ThresholdRepo persiste errorCodes et ignoredCodes", () => {
     const s = setup();
     const repo = new ThresholdRepo(s.db);
 
@@ -996,31 +1030,12 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     assert.deepEqual(connTh.errorCodes, ["5xx", "422"]);
     assert.deepEqual(connTh.ignoredCodes, [404]);
 
-    const inherited = repo.getForApi(s.conn.id, "gl-api");
+    const inherited = repo.getForApi(s.conn.id, "orders-api");
     assert.deepEqual(inherited.errorCodes, ["5xx", "422"]);
     assert.deepEqual(inherited.ignoredCodes, [404]);
 
-    repo.setForApi(s.conn.id, "_unresolved", { ...DEFAULT_THRESHOLDS, errorCodes: ["5xx"], ignoredCodes: [404] });
-    repo.setForApi(s.conn.id, "p-le-dev-attestation-d-assurance", { ...DEFAULT_THRESHOLDS, errorCodes: ["5xx", "401", "422"], ignoredCodes: [] });
-
-    const mock = new MockService(false, (apiId) => (apiId ? repo.getForApi(s.conn.id, apiId) : repo.get(s.conn.id)));
-    const ov = await mock.overview("24h");
-
-    // _unresolved ne génère que des 404 -> ignorés donc 0 erreur 4xx/5xx.
-    const unresolved = ov.find((a) => a.apiId === "_unresolved")!;
-    assert.equal(unresolved.errors4xx, 0);
-    assert.equal(unresolved.errors, 0);
-
-    // attestation génère des 401/422 -> promus en erreurs comptées et 0 en errors4xx résiduel.
-    const att = ov.find((a) => a.apiId === "p-le-dev-attestation-d-assurance")!;
-    assert.ok(att.errors > 0);
-    assert.equal(att.errors4xx, 0);
-
-    // Explorateur : 404 sur gl-api exclu du filtre "errors" mais présent dans "all".
-    const glErrs = await mock.requests("1h", { apiId: "gl-api", status: "errors" });
-    assert.equal(glErrs.some((r) => r.responseCode === 404), false);
-    const glAll = await mock.requests("1h", { apiId: "gl-api", status: "all" });
-    assert.equal(glAll.some((r) => r.responseCode === 404), true);
+    repo.setForApi(s.conn.id, "billing-api", { ...DEFAULT_THRESHOLDS, errorCodes: ["5xx", "401"], ignoredCodes: [] });
+    assert.deepEqual(repo.getForApi(s.conn.id, "billing-api").errorCodes, ["5xx", "401"]);
   });
 
   it("RBAC: hasPermission et canAccessConnection appliquent la matrice de rôles", () => {
@@ -1274,9 +1289,9 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
       category: "threshold",
       action: "threshold.api.update",
       targetType: "api",
-      targetId: "demo/gl-api",
-      targetName: "gl-api",
-      summary: "Seuils & codes HTTP modifiés pour l'API « gl-api »",
+      targetId: "prod/orders-api",
+      targetName: "orders-api",
+      summary: "Seuils & codes HTTP modifiés pour l'API « orders-api »",
       meta: { ignoredCodes: [404] },
     });
     audit.record({
@@ -1298,14 +1313,14 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
 
     const onlyThresholds = audit.list({ category: "threshold" });
     assert.equal(onlyThresholds.total, 1);
-    assert.equal(onlyThresholds.items[0]!.targetName, "gl-api");
+    assert.equal(onlyThresholds.items[0]!.targetName, "orders-api");
     assert.deepEqual(onlyThresholds.items[0]!.meta, { ignoredCodes: [404] });
 
     const onlyErrs = audit.list({ status: "error" });
     assert.equal(onlyErrs.total, 1);
     assert.equal(onlyErrs.items[0]!.action, "auth.login.failed");
 
-    const searched = audit.list({ q: "gl-api" });
+    const searched = audit.list({ q: "orders-api" });
     assert.equal(searched.total, 1);
 
     const csv = audit.toCsv(all.items);
@@ -1313,43 +1328,16 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     assert.match(csv, /"'=CMD\|'\/C calc'!A0"/);
   });
 
-  it("MockService.consumers et timeseriesOffset J-1 / J-7 renvoient des séries cohérentes", async () => {
-    const mock = new MockService();
-    const globalConsumers = await mock.consumers("24h");
-    assert.ok(globalConsumers.length >= 4);
-    // Tri décroissant par volume et somme des parts proche de 1.
-    for (let i = 1; i < globalConsumers.length; i++) {
-      assert.ok(globalConsumers[i - 1]!.requests >= globalConsumers[i]!.requests);
-    }
-    const shareSum = globalConsumers.reduce((a, c) => a + c.share, 0);
-    assert.ok(Math.abs(shareSum - 1) < 0.01);
-    assert.ok(globalConsumers.some((c) => c.errors429 > 0));
-    assert.ok(globalConsumers.some((c) => c.errorsAuth > 0));
-    assert.ok(globalConsumers.every((c) => c.distinctIps >= 1));
-
-    const glConsumers = await mock.consumers("24h", "gl-api");
-    assert.equal(glConsumers.length, 4);
-    assert.equal(glConsumers[0]!.subscription, "portail-locataires-web");
-
-    const cur = await mock.timeseries("gl-api", "6h");
-    const j1 = await mock.timeseriesOffset("gl-api", "6h", 1);
-    const j7 = await mock.timeseriesOffset("gl-api", "6h", 7);
-    assert.equal(j1.length, cur.length);
-    assert.equal(j7.length, cur.length);
-    assert.equal(j1[0]!.t, cur[0]!.t);
-    assert.equal(j7[j7.length - 1]!.t, cur[cur.length - 1]!.t);
-  });
-
-  it("computeHealth et MockService détectent une opération isolée en erreur dans une API globalement saine", async () => {
-    // 10/1000 = 1% global (< 2% seuil dégradé), mais 10/50 = 20% sur InfosCompteClient.
+  it("computeHealth détecte une opération isolée en erreur dans une API globalement saine", () => {
+    // 10/1000 = 1% global (< 2% seuil dégradé), mais 10/50 = 20% sur GetOrder.
     const res = computeHealth(
       {
         requests: 1000,
         errors: 10,
         p95Ms: 250,
         operations: [
-          { operation: "GET ComptesClientsTiers", requests: 950, errors: 0 },
-          { operation: "GET InfosCompteClient", requests: 50, errors: 10 },
+          { operation: "GET ListOrders", requests: 950, errors: 0 },
+          { operation: "GET GetOrder", requests: 50, errors: 10 },
         ],
       },
       DEFAULT_THRESHOLDS,
@@ -1357,7 +1345,7 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     assert.equal(res.health, "degraded");
     assert.equal(res.reason, "operation_errors");
     assert.equal(res.failingOperations?.length, 1);
-    assert.equal(res.failingOperations?.[0]!.operation, "GET InfosCompteClient");
+    assert.equal(res.failingOperations?.[0]!.operation, "GET GetOrder");
     assert.equal(res.failingOperations?.[0]!.severity, "down");
 
     // Petit volume bruité (2/4) ignoré pour éviter les faux positifs.
@@ -1372,14 +1360,6 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     );
     assert.equal(noisy.health, "ok");
     assert.equal(noisy.failingOperations, undefined);
-
-    // En démo, gl-api a un taux global < 2% mais GET InfosCompteClient concentre les 500.
-    const mock = new MockService();
-    const ov = await mock.overview("1h");
-    const gl = ov.find((a) => a.apiId === "gl-api")!;
-    assert.equal(gl.health, "degraded");
-    assert.equal(gl.healthReason, "operation_errors");
-    assert.ok(gl.failingOperations?.some((op) => op.operation === "GET InfosCompteClient"));
   });
 
   it("openDb configure journal_mode=DELETE et busy_timeout=5000 pour Azure Files (SMB)", () => {
@@ -1620,5 +1600,158 @@ describe("sécurité (non-régression audit)", () => {
     users.createSession(u.id, 7); // valide (createSession appelle aussi pruneExpiredSessions)
     const countRow = db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?").get(u.id) as { n: number };
     assert.equal(countRow.n, 1);
+  });
+});
+
+describe("Filtrage par IP autorisées (anti-faux positifs)", () => {
+  it("ipFilter : validation, normalisation et extraction d'IP (IPv4/IPv6/CIDR)", () => {
+    assert.equal(normalizeIpEntry(" 203.0.113.10 "), "203.0.113.10");
+    assert.equal(normalizeIpEntry("10.0.0.0/24"), "10.0.0.0/24");
+    assert.equal(normalizeIpEntry("2001:DB8::/32"), "2001:db8::/32");
+    assert.equal(normalizeIpEntry("2001:db8::1"), "2001:db8::1");
+    assert.equal(isValidIpEntry("999.0.0.1"), false);
+    assert.equal(isValidIpEntry("10.0.0.0/33"), false);
+    assert.equal(isValidIpEntry("10.0.0.1\" or 1==1"), false);
+    assert.equal(isValidIpEntry(""), false);
+
+    assert.deepEqual(normalizeIpList(["10.0.0.1", "invalid", "10.0.0.1", " 10.0.0.0/24 "]), ["10.0.0.1", "10.0.0.0/24"]);
+
+    assert.equal(extractCallerIp("10.24.8.14:54321"), "10.24.8.14");
+    assert.equal(extractCallerIp("[2001:DB8::1]:443"), "2001:db8::1");
+    assert.equal(extractCallerIp("  "), null);
+  });
+
+  it("ipFilter : matchesAllowedIp gère liste vide, IP exactes, CIDR et IPv6", () => {
+    assert.equal(matchesAllowedIp("198.51.100.77", []), true);
+    assert.equal(matchesAllowedIp(null, []), true);
+
+    const list = ["203.0.113.10", "10.24.0.0/16", "2001:db8::/32"];
+    assert.equal(matchesAllowedIp("203.0.113.10", list), true);
+    assert.equal(matchesAllowedIp("203.0.113.10:1234", list), true);
+    assert.equal(matchesAllowedIp("10.24.8.14", list), true);
+    assert.equal(matchesAllowedIp("2001:db8:1::42", list), true);
+    assert.equal(matchesAllowedIp("198.51.100.77", list), false);
+    assert.equal(matchesAllowedIp(null, list), false);
+  });
+
+  it("ipFilter : génération KQL sécurisée (simple, CIDR, IPv6, et par API)", () => {
+    assert.equal(kqlAllowedIpCondition([]), null);
+    assert.equal(kqlAllowedIpCondition(["203.0.113.10"]), `CallerIpAddress in ("203.0.113.10")`);
+    assert.equal(
+      kqlAllowedIpCondition(["203.0.113.10", "10.0.0.0/24", "2001:db8::1"]),
+      `(CallerIpAddress in ("203.0.113.10") or ipv4_is_in_any_range(CallerIpAddress, dynamic(["10.0.0.0/24"])) or ipv6_is_in_any_range(CallerIpAddress, dynamic(["2001:db8::1/128"])))`,
+    );
+
+    assert.equal(kqlPerApiIpAllowedExpr([], []), null);
+    assert.equal(
+      kqlPerApiIpAllowedExpr(["10.0.0.1"], [{ apiId: "orders-api", allowedIps: ["10.0.0.2"] }]),
+      `case(ApiId == "orders-api", CallerIpAddress in ("10.0.0.2"), CallerIpAddress in ("10.0.0.1"))`,
+    );
+    assert.equal(
+      kqlPerApiIpAllowedExpr(["10.0.0.1"], [{ apiId: "orders-api", allowedIps: [] }]),
+      `case(ApiId == "orders-api", true, CallerIpAddress in ("10.0.0.1"))`,
+    );
+  });
+
+  it("ThresholdRepo : sauvegarde, héritage et réinitialisation de allowedIps", () => {
+    const s = setup();
+    const repo = new ThresholdRepo(s.db);
+    assert.deepEqual(repo.get(s.conn.id).allowedIps, []);
+
+    const updated = repo.setAllowedIps(s.conn.id, ["10.24.0.0/16", "203.0.113.10"]);
+    assert.deepEqual(updated.allowedIps, ["10.24.0.0/16", "203.0.113.10"]);
+    assert.deepEqual(repo.getForApi(s.conn.id, "orders-api").allowedIps, ["10.24.0.0/16", "203.0.113.10"]);
+
+    repo.setForApi(s.conn.id, "orders-api", { ...DEFAULT_THRESHOLDS, allowedIps: ["195.25.104.22"] });
+    assert.deepEqual(repo.getForApi(s.conn.id, "orders-api").allowedIps, ["195.25.104.22"]);
+    assert.equal(repo.listApiOverrides(s.conn.id).length, 1);
+
+    repo.resetForApi(s.conn.id, "orders-api");
+    assert.deepEqual(repo.getForApi(s.conn.id, "orders-api").allowedIps, ["10.24.0.0/16", "203.0.113.10"]);
+  });
+
+  it("adminRoutes : création et modification de connexion avec allowedIps et rejet des IP invalides", async () => {
+    const db = openDb(":memory:");
+    const key = randomBytes(32);
+    const repo = new ConnectionRepo(db, key);
+    const thresholds = new ThresholdRepo(db);
+    const registry = new MetricsRegistry(repo, false, thresholds);
+    const channels = new ChannelRepo(db, key);
+    const teams = new TeamsNotifier(channels, { publicUrl: "https://app.exemple.fr", allowedHosts: DEFAULT_ALLOWED_HOSTS });
+    const users = new UserRepo(db);
+    const adminUser = users.create({ email: "admin@exemple.fr", displayName: "Admin", role: "admin" });
+    const session = users.createSession(adminUser.id);
+    const cookie = `${SESSION_COOKIE}=${encodeURIComponent(session.token)}`;
+
+    const app = Fastify();
+    app.setErrorHandler((err: Error & { statusCode?: number }, _req, reply) => {
+      if (err instanceof ZodError) return reply.code(400).send({ error: "Paramètres invalides" });
+      return reply.code(err.statusCode ?? 500).send({ error: err.message });
+    });
+    await app.register(adminRoutes, {
+      repo,
+      registry,
+      channels,
+      teams,
+      functionApps: new FunctionAppRepo(db),
+      thresholds,
+      rules: new WatchRuleRepo(db),
+      maintenances: new MaintenanceRepo(db),
+      users,
+    });
+
+    const badRes = await app.inject({
+      method: "POST",
+      url: "/api/admin/connections",
+      headers: { cookie },
+      payload: {
+        name: "APIM Bad",
+        kind: "loganalytics",
+        workspaceId: "11111111-1111-1111-1111-111111111111",
+        auth: "host",
+        enabled: true,
+        allowedIps: ["pas-une-ip"],
+      },
+    });
+    assert.equal(badRes.statusCode, 400);
+
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/admin/connections",
+      headers: { cookie },
+      payload: {
+        name: "APIM Filtrée",
+        kind: "loganalytics",
+        workspaceId: "11111111-1111-1111-1111-111111111111",
+        auth: "host",
+        enabled: true,
+        allowedIps: ["203.0.113.10", "10.0.0.0/24"],
+      },
+    });
+    assert.equal(createRes.statusCode, 201);
+    const created = createRes.json() as { id: string; allowedIps: string[] };
+    assert.deepEqual(created.allowedIps, ["203.0.113.10", "10.0.0.0/24"]);
+    assert.deepEqual(thresholds.get(created.id).allowedIps, ["203.0.113.10", "10.0.0.0/24"]);
+
+    // Mise à jour en vidant la liste d'IP
+    const putRes = await app.inject({
+      method: "PUT",
+      url: `/api/admin/connections/${created.id}`,
+      headers: { cookie },
+      payload: {
+        name: "APIM Filtrée",
+        kind: "loganalytics",
+        workspaceId: "11111111-1111-1111-1111-111111111111",
+        auth: "host",
+        enabled: true,
+        allowedIps: [],
+      },
+    });
+    assert.equal(putRes.statusCode, 200);
+    const updated = putRes.json() as { allowedIps: string[] };
+    assert.deepEqual(updated.allowedIps, []);
+    assert.deepEqual(thresholds.get(created.id).allowedIps, []);
+
+    await app.close();
   });
 });

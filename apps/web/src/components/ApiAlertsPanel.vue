@@ -4,6 +4,7 @@ import { computed, reactive, ref, watch } from "vue";
 import { admin, adminToken, api } from "../lib/api";
 import { connectionId } from "../lib/connection";
 import type { Range, RuleEvalResult, RuleFamily, RuleMetric, RuleSeverity, WatchRule, WatchRuleInput } from "../types";
+import AllowedIpsConfig from "./AllowedIpsConfig.vue";
 import HttpCodesConfig from "./HttpCodesConfig.vue";
 import Icon from "./layout/Icon.vue";
 
@@ -42,9 +43,11 @@ function unlock() {
 }
 
 // --- 1. Seuils de santé & SLO propres à cette API ---
+const hasConn = computed(() => Boolean(connectionId.value));
 const thresholdsQ = useQuery({
   queryKey: ["api-thresholds", connectionId, props.apiId],
   queryFn: () => api.apiThresholds(connectionId.value, props.apiId),
+  enabled: hasConn,
 });
 
 const thForm = reactive({
@@ -55,6 +58,7 @@ const thForm = reactive({
   sloPct: 99.9,
   errorCodes: ["5xx"] as string[],
   ignoredCodes: [] as number[],
+  allowedIps: [] as string[],
 });
 const thMsg = ref("");
 const thErr = ref("");
@@ -70,6 +74,7 @@ watch(
     thForm.sloPct = +(t.sloTarget * 100).toFixed(3);
     thForm.errorCodes = [...(t.errorCodes ?? ["5xx"])];
     thForm.ignoredCodes = [...(t.ignoredCodes ?? [])];
+    thForm.allowedIps = [...(t.allowedIps ?? [])];
   },
   { immediate: true },
 );
@@ -88,6 +93,7 @@ function invalidateThresholds() {
   qc.invalidateQueries({ queryKey: ["requests"] });
   qc.invalidateQueries({ queryKey: ["api-timeseries", connectionId.value, props.apiId] });
   qc.invalidateQueries({ queryKey: ["api-operations", connectionId.value, props.apiId] });
+  qc.invalidateQueries({ queryKey: ["consumers"] });
 }
 
 const saveThresholds = useMutation({
@@ -100,6 +106,7 @@ const saveThresholds = useMutation({
       sloTarget: thForm.sloPct / 100,
       errorCodes: thForm.errorCodes,
       ignoredCodes: thForm.ignoredCodes,
+      allowedIps: thForm.allowedIps,
     }),
   onSuccess: () => {
     thErr.value = "";
@@ -129,6 +136,7 @@ const resetThresholds = useMutation({
 const rulesQ = useQuery({
   queryKey: ["rules", connectionId],
   queryFn: () => api.rules(connectionId.value),
+  enabled: hasConn,
 });
 const apiRules = computed(() =>
   (rulesQ.data.value?.rules ?? []).filter((r) => r.apiId === props.apiId || r.apiId === null),
@@ -142,8 +150,8 @@ const METRICS_BY_FAMILY: Record<RuleFamily, { value: RuleMetric; label: string; 
   ],
   backend: [
     { value: "exception_type", label: "Exception Application Insights", unit: "exc.", placeholder: "TimeoutException", def: 3 },
-    { value: "dependency_failures", label: "Échecs sur une dépendance", unit: "échecs", placeholder: "Snowflake, SQL, HTTP…", def: 1 },
-    { value: "dependency_latency", label: "Latence p95 d'une dépendance", unit: "ms", placeholder: "Snowflake, SQL…", def: 500 },
+    { value: "dependency_failures", label: "Échecs sur une dépendance", unit: "échecs", placeholder: "SQL, Redis, HTTP…", def: 1 },
+    { value: "dependency_latency", label: "Latence p95 d'une dépendance", unit: "ms", placeholder: "SQL, HTTP…", def: 500 },
     { value: "host_restarts", label: "Démarrages / arrêts d'hôtes", unit: "évén.", placeholder: "stop ou start", def: 3 },
   ],
   activity: [
@@ -250,6 +258,7 @@ const removeRule = useMutation({
 const maintQ = useQuery({
   queryKey: ["maintenances", connectionId],
   queryFn: () => api.maintenances(connectionId.value),
+  enabled: hasConn,
 });
 const apiMaintenances = computed(() =>
   (maintQ.data.value ?? []).filter((m) => m.apiId === props.apiId || m.apiId === null),
@@ -348,6 +357,8 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
           v-model:ignored-codes="thForm.ignoredCodes"
           :disabled="!canEdit"
         />
+
+        <AllowedIpsConfig v-model:allowed-ips="thForm.allowedIps" :disabled="!canEdit" />
 
         <p v-if="thErr" class="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ thErr }}</p>
         <p v-if="thMsg" class="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">{{ thMsg }}</p>

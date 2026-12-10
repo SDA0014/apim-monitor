@@ -4,6 +4,7 @@ import { computed, ref } from "vue";
 import { RouterLink } from "vue-router";
 import HealthBadge from "../components/HealthBadge.vue";
 import Icon from "../components/layout/Icon.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
@@ -22,6 +23,7 @@ const selected = ref<SelectedNode | null>(null);
 const topoQ = useQuery({
   queryKey: ["topology", connectionId, range],
   queryFn: () => api.topology(connectionId.value, range.value),
+  enabled: computed(() => Boolean(connectionId.value)),
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 
@@ -161,7 +163,8 @@ const inspectDetail = computed(() => {
     </div>
   </div>
 
-  <SkeletonBlock v-if="topoQ.isPending.value" :rows="4" height="h-80" />
+  <NoConnectionState v-if="!connectionId" />
+  <SkeletonBlock v-else-if="topoQ.isPending.value" :rows="4" height="h-80" />
   <div v-else-if="topoQ.error.value" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
     Erreur: {{ topoQ.error.value.message }}
   </div>

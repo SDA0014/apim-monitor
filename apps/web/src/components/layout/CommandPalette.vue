@@ -16,7 +16,11 @@ const query = ref("");
 const active = ref(0);
 let opener: HTMLElement | null = null;
 
-const overview = useQuery({ queryKey: ["overview", connectionId, "1h"], queryFn: () => api.overview(connectionId.value, "1h") });
+const overview = useQuery({
+  queryKey: ["overview", connectionId, "1h"],
+  queryFn: () => api.overview(connectionId.value, "1h"),
+  enabled: computed(() => Boolean(connectionId.value)),
+});
 
 const PAGES: Item[] = [
   { id: "p-overview", label: "Vue d'ensemble", hint: "Page", group: "Pages", to: "/" },

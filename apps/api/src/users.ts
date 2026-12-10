@@ -250,9 +250,9 @@ export class UserRepo {
       `INSERT OR IGNORE INTO users (id, email, display_name, provider, external_id, role, allowed_connections, active, last_login_at, created_at, updated_at)
        VALUES (?, ?, ?, 'demo', NULL, ?, '[]', 1, NULL, ?, ?)`,
     );
-    stmt.run("demo-user-admin", "admin@apim-monitor.local", "Sofiene (Admin)", "admin", now, now);
-    stmt.run("demo-user-operator", "ops@apim-monitor.local", "Claire Martin (Opérateur)", "operator", now, now);
-    stmt.run("demo-user-viewer", "viewer@apim-monitor.local", "Lucas Bernard (Lecteur)", "viewer", now, now);
+    stmt.run("demo-user-admin", "admin@apim-monitor.local", "Administrateur (Démo)", "admin", now, now);
+    stmt.run("demo-user-operator", "ops@apim-monitor.local", "Opérateur (Démo)", "operator", now, now);
+    stmt.run("demo-user-viewer", "viewer@apim-monitor.local", "Lecteur (Démo)", "viewer", now, now);
   }
 
   createSession(userId: string, ttlDays = 7): { token: string; expiresAt: string } {

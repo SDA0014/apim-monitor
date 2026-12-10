@@ -9,6 +9,7 @@ import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction } fr
 import type { ConnectionInput, ConnectionRepo } from "../connections.js";
 import { HttpError } from "../errors.js";
 import { ERROR_CODE_TOKEN_RE } from "../httpCodes.js";
+import { isValidIpEntry, MAX_ALLOWED_IPS, normalizeIpList } from "../ipFilter.js";
 import type { MaintenanceRepo } from "../maintenances.js";
 import { LogAnalyticsService, type HistoryInfo } from "../services/logs.service.js";
 import { assertAllowedChannelUrl, type TeamsNotifier } from "../notify.js";
@@ -22,10 +23,15 @@ import { canAccessConnection, hasPermission, ROLE_PERMISSIONS, type Permission, 
 
 const GUID = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, "GUID attendu");
 
+const allowedIpsSchema = z
+  .array(z.string().trim().refine((s) => isValidIpEntry(s), "Adresse IP ou plage CIDR invalide"))
+  .max(MAX_ALLOWED_IPS)
+  .transform((a) => normalizeIpList(a));
+
 const inputSchema = z
   .object({
     name: z.string().trim().min(1).max(60),
-    kind: z.enum(["mock", "loganalytics"]),
+    kind: z.enum(["loganalytics"]).default("loganalytics"),
     enabled: z.boolean().default(true),
     workspaceId: GUID.optional(),
     activityWorkspaceId: GUID.optional(), // si le journal d'activité arrive dans un autre workspace
@@ -33,9 +39,9 @@ const inputSchema = z
     tenantId: GUID.optional(),
     clientId: GUID.optional(),
     clientSecret: z.string().min(1).max(512).optional(),
+    allowedIps: allowedIpsSchema.optional(),
   })
   .superRefine((v, ctx) => {
-    if (v.kind !== "loganalytics") return;
     if (!v.workspaceId) ctx.addIssue({ code: "custom", path: ["workspaceId"], message: "Workspace ID requis" });
     if (v.auth === "service_principal") {
       if (!v.tenantId) ctx.addIssue({ code: "custom", path: ["tenantId"], message: "Tenant ID requis" });
@@ -43,9 +49,7 @@ const inputSchema = z
     }
   });
 
-// Une connexion de démo n'a ni workspace ni identifiants: on ne garde que le nom et l'état.
 function normalize(v: z.infer<typeof inputSchema>): ConnectionInput {
-  if (v.kind === "mock") return { name: v.name, kind: "mock", auth: "host", enabled: v.enabled };
   if (v.auth === "host") return { name: v.name, kind: v.kind, auth: "host", workspaceId: v.workspaceId, activityWorkspaceId: v.activityWorkspaceId, enabled: v.enabled };
   return v;
 }
@@ -189,6 +193,7 @@ const thresholdsSchema = z
     sloTarget: z.number().min(0.8).max(0.99999),
     errorCodes: z.array(z.string().regex(ERROR_CODE_TOKEN_RE, "Code HTTP invalide")).max(20).optional().default(["5xx"]),
     ignoredCodes: z.array(z.number().int().min(100).max(599)).max(30).optional().default([]),
+    allowedIps: allowedIpsSchema.optional().default([]),
   })
   .refine((v) => v.degradedErrorRate < v.downErrorRate, {
     message: "Le seuil dégradé doit être inférieur au seuil de panne",
@@ -332,24 +337,31 @@ export async function adminRoutes(
       return repo
         .list()
         .filter((c) => !principal || canAccessConnection(principal.allowedConnections, c.id))
-        .map((c) =>
-          canSeeSecretsMeta
-            ? c
+        .map((c) => {
+          const allowedIps = thresholds.get(c.id).allowedIps;
+          return canSeeSecretsMeta
+            ? { ...c, allowedIps }
             : {
                 ...c,
+                allowedIps,
                 workspaceId: null,
                 activityWorkspaceId: null,
                 tenantId: null,
                 clientId: null,
                 lastTest: null,
-              },
-        );
+              };
+        });
     });
 
     secured.post("/api/admin/connections", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
-      const input = normalize(inputSchema.parse(req.body));
+      const parsed = inputSchema.parse(req.body);
+      const input = normalize(parsed);
       if (input.auth === "service_principal" && !input.clientSecret) throw new HttpError(400, "Secret client requis");
       const created = repo.create(input);
+      if (parsed.allowedIps?.length) {
+        thresholds.setAllowedIps(created.id, parsed.allowedIps);
+      }
+      const allowedIps = thresholds.get(created.id).allowedIps;
       logAction(req, {
         audit,
         users,
@@ -360,22 +372,27 @@ export async function adminRoutes(
         targetId: created.id,
         targetName: created.name,
         summary: `Création connexion « ${created.name} » (${created.kind})`,
-        meta: { kind: created.kind, auth: created.auth, enabled: created.enabled },
+        meta: { kind: created.kind, auth: created.auth, enabled: created.enabled, allowedIps },
       });
-      return reply.code(201).send(created);
+      return reply.code(201).send({ ...created, allowedIps });
     });
 
     secured.put("/api/admin/connections/:id", { preHandler: requirePerm("connections:write") }, async (req) => {
       const id = idOf(req);
       const existing = repo.get(id);
       if (!existing) throw new HttpError(404, "Connexion introuvable");
-      const input = normalize(inputSchema.parse(req.body));
+      const parsed = inputSchema.parse(req.body);
+      const input = normalize(parsed);
       // Passer en service principal exige un secret, sauf s'il est déjà stocké.
       if (input.auth === "service_principal" && !input.clientSecret && !existing.hasSecret) {
         throw new HttpError(400, "Secret client requis");
       }
       const updated = repo.update(id, input);
       if (!updated) throw new HttpError(404, "Connexion introuvable");
+      if (parsed.allowedIps !== undefined) {
+        thresholds.setAllowedIps(id, parsed.allowedIps);
+      }
+      const allowedIps = thresholds.get(id).allowedIps;
       registry.invalidate(id);
       logAction(req, {
         audit,
@@ -387,9 +404,9 @@ export async function adminRoutes(
         targetId: id,
         targetName: updated.name,
         summary: `Modification connexion « ${updated.name} »`,
-        meta: { kind: updated.kind, auth: updated.auth, enabled: updated.enabled },
+        meta: { kind: updated.kind, auth: updated.auth, enabled: updated.enabled, allowedIps },
       });
-      return updated;
+      return { ...updated, allowedIps };
     });
 
     secured.delete("/api/admin/connections/:id", { preHandler: requirePerm("connections:write") }, async (req, reply) => {
@@ -583,7 +600,7 @@ export async function adminRoutes(
       try {
         await teams.sendTest(id, {
           type: "test",
-          connectionId: "demo",
+          connectionId: "test",
           connectionName: "Test",
           apiId: "exemple-api",
           health: "down",
@@ -632,14 +649,11 @@ export async function adminRoutes(
       let history: HistoryInfo | null = null;
       try {
         const svc = registry.build(id);
-        if (svc instanceof LogAnalyticsService) {
-          history = await svc.history();
-          message = history.rows
-            ? `${history.rows.toLocaleString("fr-FR")} requêtes, ${history.apis} API, du ${history.firstAt} au ${history.lastAt}`
-            : "Connexion OK mais aucune donnée dans ApiManagementGatewayLogs: vérifier les diagnostic settings de l'APIM";
-        } else {
-          message = "Données fictives (aucune connexion Azure)";
-        }
+        if (!(svc instanceof LogAnalyticsService)) throw new HttpError(404, "Connexion introuvable");
+        history = await svc.history();
+        message = history.rows
+          ? `${history.rows.toLocaleString("fr-FR")} requêtes, ${history.apis} API, du ${history.firstAt} au ${history.lastAt}`
+          : "Connexion OK mais aucune donnée dans ApiManagementGatewayLogs: vérifier les diagnostic settings de l'APIM";
       } catch (e) {
         ok = false;
         // L'administrateur a besoin du détail Azure; le client normal, lui, ne le voit jamais.
@@ -684,6 +698,7 @@ export async function adminRoutes(
         meta: {
           errorCodes: saved.errorCodes,
           ignoredCodes: saved.ignoredCodes,
+          allowedIps: saved.allowedIps,
           sloTarget: saved.sloTarget,
           degradedP95Ms: saved.degradedP95Ms,
         },
@@ -731,6 +746,7 @@ export async function adminRoutes(
           connectionId: id,
           errorCodes: saved.errorCodes,
           ignoredCodes: saved.ignoredCodes,
+          allowedIps: saved.allowedIps,
           sloTarget: saved.sloTarget,
           degradedP95Ms: saved.degradedP95Ms,
         },

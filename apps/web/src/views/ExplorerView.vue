@@ -6,6 +6,7 @@ import Icon from "../components/layout/Icon.vue";
 import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
 import TraceDrawer from "../components/TraceDrawer.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { useRouteQuery } from "../composables/useRouteQuery";
 import { api } from "../lib/api";
@@ -21,10 +22,12 @@ const q = useRouteQuery<string>("q", "");
 const traceId = useRouteQuery<string>("trace", "");
 
 const refetchInterval = computed(() => (livePaused.value ? false : 30_000));
+const hasConn = computed(() => Boolean(connectionId.value));
 
 const overviewQ = useQuery({
   queryKey: ["overview", connectionId, "7d"],
   queryFn: () => api.overview(connectionId.value, "7d"),
+  enabled: hasConn,
 });
 
 const requestsQ = useQuery({
@@ -37,6 +40,7 @@ const requestsQ = useQuery({
       q: q.value || undefined,
       limit: 150,
     }),
+  enabled: hasConn,
   refetchInterval,
 });
 
@@ -59,7 +63,7 @@ function exportCsv() {
   downloadCsv(
     `requetes-${range.value}-${stamp()}.csv`,
     toCsv(
-      ["Date", "API", "Opération", "Code APIM", "Code Backend", "Total (ms)", "Gateway (ms)", "Backend (ms)", "CorrelationId", "Source erreur", "Raison", "Message"],
+      ["Date", "API", "Opération", "Code APIM", "Code Backend", "Total (ms)", "Gateway (ms)", "Backend (ms)", "IP appelant", "CorrelationId", "Source erreur", "Raison", "Message"],
       rows.value.map((r) => [
         r.time,
         r.apiId,
@@ -69,6 +73,7 @@ function exportCsv() {
         r.totalTimeMs,
         r.gatewayTimeMs,
         r.backendTimeMs,
+        r.callerIp ?? "",
         r.correlationId,
         r.errorSource ?? "",
         r.errorReason ?? "",
@@ -98,9 +103,12 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
     </div>
   </div>
 
+  <NoConnectionState v-if="!connectionId" />
+
+  <template v-else>
   <!-- Barre de filtres -->
   <div class="mb-4 flex flex-wrap items-center gap-3">
-    <SearchBox v-model="q" label="Rechercher par CorrelationId ou opération" placeholder="CorrelationId, opération…" />
+    <SearchBox v-model="q" label="Rechercher par CorrelationId, opération ou IP" placeholder="CorrelationId, opération, IP…" />
 
     <select
       v-model="apiFilter"
@@ -153,6 +161,7 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
           <th class="px-4 py-2 font-medium">APIM → Backend</th>
           <th class="px-4 py-2.5 font-medium">Temps (APIM / Back)</th>
           <th class="px-4 py-2.5 font-medium">Cause / Message</th>
+          <th class="px-4 py-2.5 font-medium">IP appelant</th>
           <th class="px-4 py-2.5 font-medium">CorrelationId</th>
         </tr>
       </thead>
@@ -192,12 +201,15 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
             <span v-if="r.errorMessage" class="text-slate-500 dark:text-slate-400">{{ r.errorMessage }}</span>
             <span v-else-if="!r.errorReason" class="text-slate-400">—</span>
           </td>
+          <td class="whitespace-nowrap px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400">
+            {{ r.callerIp ?? "—" }}
+          </td>
           <td class="px-4 py-2.5 font-mono text-sky-700 underline decoration-sky-400/50 dark:text-sky-400">
             {{ r.correlationId.slice(0, 12) }}…
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td colspan="7" class="px-4 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
+          <td colspan="8" class="px-4 py-10 text-center text-sm text-slate-500 dark:text-slate-400">
             Aucune requête ne correspond à ces critères sur la plage sélectionnée.
           </td>
         </tr>
@@ -206,4 +218,5 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
   </div>
 
   <TraceDrawer :correlation-id="traceId || null" @close="traceId = ''" />
+  </template>
 </template>

@@ -8,11 +8,12 @@ import Icon from "./layout/Icon.vue";
 const props = defineProps<{ connections: AdminConnection[] }>();
 const qc = useQueryClient();
 
-const selectedId = ref(props.connections[0]?.id ?? "demo");
+const selectedId = ref(props.connections[0]?.id ?? "");
 watch(
   () => props.connections,
   (list) => {
-    if (list.length && !list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
+    if (!list.length) selectedId.value = "";
+    else if (!list.some((c) => c.id === selectedId.value)) selectedId.value = list[0]!.id;
   },
 );
 
@@ -56,17 +57,17 @@ const METRIC_OPTIONS: Record<
 > = {
   apim: [
     { value: "status_code", label: "Codes HTTP précis (401, 429, 5xx…)", targetLabel: "Code(s) HTTP (séparés par virgule)", targetPlaceholder: "401,403 ou 429 ou 5xx", unit: "occ.", defaultThreshold: 10 },
-    { value: "operation_errors", label: "Erreurs 5xx sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "InfosCompteClient (vide = toutes)", unit: "err.", defaultThreshold: 5 },
-    { value: "operation_latency", label: "Latence p95 sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "InfosCompteClient (vide = toutes)", unit: "ms", defaultThreshold: 800 },
+    { value: "operation_errors", label: "Erreurs 5xx sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "GetOrder (vide = toutes)", unit: "err.", defaultThreshold: 5 },
+    { value: "operation_latency", label: "Latence p95 sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "GetOrder (vide = toutes)", unit: "ms", defaultThreshold: 800 },
   ],
   backend: [
     { value: "exception_type", label: "Type d'exception Application Insights", targetLabel: "Motif d'exception ou méthode", targetPlaceholder: "TimeoutException (vide = toutes)", unit: "exc.", defaultThreshold: 3 },
-    { value: "dependency_failures", label: "Échecs sur une dépendance externe", targetLabel: "Nom ou type de dépendance", targetPlaceholder: "Snowflake, PDF Renderer, SQL…", unit: "échecs", defaultThreshold: 1 },
-    { value: "dependency_latency", label: "Latence p95 d'une dépendance externe", targetLabel: "Nom ou type de dépendance", targetPlaceholder: "Snowflake, SQL, HTTP…", unit: "ms", defaultThreshold: 500 },
+    { value: "dependency_failures", label: "Échecs sur une dépendance externe", targetLabel: "Nom ou type de dépendance", targetPlaceholder: "SQL, Redis, HTTP…", unit: "échecs", defaultThreshold: 1 },
+    { value: "dependency_latency", label: "Latence p95 d'une dépendance externe", targetLabel: "Nom ou type de dépendance", targetPlaceholder: "SQL, HTTP…", unit: "ms", defaultThreshold: 500 },
     { value: "host_restarts", label: "Démarrages / arrêts d'hôtes Functions", targetLabel: "Type ('start' ou 'stop')", targetPlaceholder: "start (ou stop pour Stopping JobHost)", unit: "évén.", defaultThreshold: 5 },
   ],
   activity: [
-    { value: "failed_change", label: "Déploiement ou opération Azure en échec", targetLabel: "Ressource ou motif (optionnel)", targetPlaceholder: "func-snowflake-prd (vide = tout échec)", unit: "échecs", defaultThreshold: 1 },
+    { value: "failed_change", label: "Déploiement ou opération Azure en échec", targetLabel: "Ressource ou motif (optionnel)", targetPlaceholder: "func-orders-prd (vide = tout échec)", unit: "échecs", defaultThreshold: 1 },
     { value: "change_kind", label: "Type de changement Azure", targetLabel: "Type (deployment, config, slot_swap, api_change, restart)", targetPlaceholder: "api_change", unit: "évén.", defaultThreshold: 1 },
     { value: "azure_operation", label: "Opération Azure personnalisée", targetLabel: "Motif d'opération ou ressource", targetPlaceholder: "POLICIES/WRITE ou SLOTSSWAP", unit: "évén.", defaultThreshold: 1 },
   ],
@@ -254,7 +255,7 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
           Définis des événements précis à détecter (codes HTTP, routes lentes, exceptions, dépendances, déploiements Azure) avec alerte Teams.
         </p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div v-if="connections.length" class="flex flex-wrap items-center gap-2">
         <select v-model="selectedId" aria-label="Connexion" class="input-surface h-8 px-2.5 text-xs font-medium">
           <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }}</option>
         </select>
@@ -277,6 +278,12 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
         </button>
       </div>
     </div>
+
+    <p v-if="!connections.length" class="card-surface p-5 text-sm text-slate-500 dark:text-slate-400">
+      Aucune connexion APIM configurée. Ajoutez-en une dans l'onglet Connexions.
+    </p>
+
+    <template v-else>
 
     <!-- Formulaire création / édition -->
     <form v-if="editing" class="card-surface space-y-4 p-5" @submit.prevent="save.mutate()">
@@ -305,7 +312,7 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
       <div class="grid gap-4 sm:grid-cols-2">
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
           Nom de la règle
-          <input v-model="form.name" required maxlength="80" placeholder="Ex : Pic d'erreurs 401 sur gl-api" :class="field" />
+          <input v-model="form.name" required maxlength="80" placeholder="Ex : Pic d'erreurs 401 sur orders-api" :class="field" />
         </label>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
           Famille d'événement
@@ -501,5 +508,6 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
         </li>
       </ul>
     </section>
+    </template>
   </section>
 </template>

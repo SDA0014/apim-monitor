@@ -9,6 +9,7 @@ import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
 import SortHeader from "../components/table/SortHeader.vue";
 import KpiCard from "../components/ui/KpiCard.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import Sparkline from "../components/ui/Sparkline.vue";
 import { useRouteQuery, useSort } from "../composables/useRouteQuery";
@@ -28,36 +29,43 @@ const healthFilter = useRouteQuery<"all" | Health>("health", "all", ["all", "dow
 const KEYS = ["apiId", "health", "availability", "requests", "errors4xx", "errors", "errorRate", "p95Ms"] as const;
 const { state: sort, toggle } = useSort(KEYS, "health", "asc");
 
+const hasConn = computed(() => Boolean(connectionId.value));
 const { data, isPending, error } = useQuery({
   queryKey: ["overview", connectionId, range],
   queryFn: () => api.overview(connectionId.value, range.value),
+  enabled: hasConn,
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 const thresholdsQ = useQuery({
   queryKey: ["thresholds", connectionId],
   queryFn: () => api.thresholds(connectionId.value),
+  enabled: hasConn,
 });
 const changesQ = useQuery({
   queryKey: ["changes", connectionId, "24h"],
   queryFn: () => api.changes(connectionId.value, "24h"),
+  enabled: hasConn,
   retry: false,
   refetchInterval: computed(() => (livePaused.value ? false : 60_000)),
 });
 const rulesQ = useQuery({
   queryKey: ["rules", connectionId],
   queryFn: () => api.rules(connectionId.value),
+  enabled: hasConn,
   retry: false,
   refetchInterval: computed(() => (livePaused.value ? false : 60_000)),
 });
 const maintenancesQ = useQuery({
   queryKey: ["maintenances", connectionId],
   queryFn: () => api.maintenances(connectionId.value),
+  enabled: hasConn,
   retry: false,
   refetchInterval: computed(() => (livePaused.value ? false : 60_000)),
 });
 const consumersQ = useQuery({
   queryKey: ["consumers", connectionId, range],
   queryFn: () => api.consumers(connectionId.value, range.value),
+  enabled: hasConn,
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 const inMaintenance = (apiId: string) =>
@@ -148,7 +156,8 @@ const fmtDelta = (d: number | null) => {
     </div>
   </div>
 
-  <SkeletonBlock v-if="isPending" :rows="5" height="h-64" />
+  <NoConnectionState v-if="!connectionId" />
+  <SkeletonBlock v-else-if="isPending" :rows="5" height="h-64" />
   <div v-else-if="error" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
     Erreur: {{ error.message }}
   </div>

@@ -14,7 +14,7 @@ npm install
 npm run dev              # web: http://localhost:5173  api: http://localhost:3000
 ```
 
-Une connexion **Démo** (données fictives) existe d'office: rien à configurer pour essayer l'app.
+Au premier démarrage, l'application est vierge : rendez-vous dans **Administration → Connexions** pour ajouter votre premier workspace Azure Log Analytics.
 
 ## Brancher une APIM (page Administration)
 Les APIM se gèrent depuis l'interface (**Administration** > *Ajouter une connexion*), pas dans `.env`:
@@ -28,8 +28,8 @@ Les secrets sont chiffrés (AES-256-GCM) dans la base SQLite et ne sont jamais r
 Le serveur vérifie la santé de chaque connexion toutes les minutes, même sans onglet ouvert, et enregistre les **incidents** (page *Incidents*).
 - **Anti-bruit** : un incident s'ouvre après 2 vérifications mauvaises consécutives et se clôt après 3 bonnes. Pas de notification répétée tant qu'il dure, sauf aggravation (dégradée → en panne).
 - **Supervision aveugle** : si la source (Azure) devient illisible (secret expiré, droits retirés), c'est signalé comme un incident à part.
-- **Teams** : *Administration* > *Notifications Teams* > *Ajouter un canal*. Dans Teams, crée un workflow « Publier dans un canal lorsqu'une demande de webhook est reçue » et colle l'URL. Elle est chiffrée, limitée aux domaines Microsoft en HTTPS, et jamais ré-affichée.
-- La connexion de démo n'est pas surveillée (`MONITOR_INCLUDE_DEMO=true` pour tester en dev).
+- **Teams / Slack / Webhook** : *Administration* > *Canaux* > *Ajouter un canal*. Dans Teams, crée un workflow « Publier dans un canal lorsqu'une demande de webhook est reçue » et colle l'URL. Elle est chiffrée, limitée aux domaines autorisés en HTTPS (`WEBHOOK_ALLOWED_HOSTS`), et jamais ré-affichée.
+- **Filtrage par adresses IP autorisées** : dans *Administration* (ajout/édition de connexion ou onglet *Seuils & SLO*) et par API (*Alertes & seuils*), il est possible de restreindre toute la supervision (métriques, santé, alertes, consommateurs et explorateur) aux seules IP / plages CIDR autorisées (évite les faux positifs et le bruit d'appelants non autorisés).
 - Lancer **une seule instance** de l'API, sinon les notifications partent en double.
 
 Tests de la logique d'incident et des envois : `npm test -w apps/api`.
@@ -53,11 +53,27 @@ Dans *Administration*, chaque connexion peut déclarer ses **Function Apps** : n
 Barre latérale (Supervision, Configuration) avec compteur d'incidents et pastille de santé, fil d'Ariane, statut global et heure de dernière actualisation dans la barre du haut. **Ctrl/⌘ + K** (ou `/`) ouvre la recherche rapide d'API et de pages. Utilisable au clavier et au lecteur d'écran (lien d'évitement, focus visible, menu mobile inerte quand il est fermé).
 
 ## Docker
-```bash
-cp .env.example .env     # puis renseigner ADMIN_TOKEN et APP_SECRET_KEY
-docker compose up --build   # http://localhost:8080
-```
-`ADMIN_TOKEN` et `APP_SECRET_KEY` sont obligatoires en production. Les connexions sont dans le volume `data`; **sauvegarde `APP_SECRET_KEY` séparément**, sans elle les secrets enregistrés sont illisibles.
+
+Deux modes sont disponibles (voir le guide complet [docs/DOCKER.md](./docs/DOCKER.md) pour la liste des vérifications préalables, variables d'environnement et dépannage) :
+
+1. **Image mono-conteneur (recommandée, API + SPA Vue sur le port `3000`)** via [Dockerfile](./Dockerfile) :
+   ```bash
+   docker build -t apim-monitor:latest .
+   docker run -d --name apim-monitor -p 3000:3000 -v apim_data:/data \
+     -e NODE_ENV=production -e APP_SECRET_KEY="$(openssl rand -base64 32)" \
+     -e ADMIN_TOKEN="$(openssl rand -hex 24)" \
+     -e WEB_ORIGIN="http://localhost:3000" -e PUBLIC_URL="http://localhost:3000" \
+     apim-monitor:latest
+   ```
+2. **Stack 2 conteneurs (API + Nginx sur le port `8080`)** via [docker-compose.yml](./docker-compose.yml) :
+   ```bash
+   cp .env.example .env     # renseigner ADMIN_TOKEN (>=16 car.) et APP_SECRET_KEY (32 octets base64)
+   docker compose up --build   # http://localhost:8080
+   ```
+
+`APP_SECRET_KEY` (et `ADMIN_TOKEN` si vous n'utilisez pas uniquement Entra ID) sont obligatoires en production ; `WEB_ORIGIN` / `PUBLIC_URL` doivent correspondre à l'URL publique pour CORS et la protection CSRF. Conservez **1 seule instance** sur le volume `/data` et **sauvegardez `APP_SECRET_KEY` séparément** : sans elle, les secrets stockés en base SQLite sont illisibles.
+
+Déploiement Azure : [docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md](./docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md) · [docs/DEPLOY_AZURE.md](./docs/DEPLOY_AZURE.md).
 
 ## Prochaines étapes
 - Relier chaque API à sa Function App (via le backend APIM) pour des changements ciblés par API

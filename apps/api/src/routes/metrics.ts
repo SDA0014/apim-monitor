@@ -122,8 +122,7 @@ export async function metricsRoutes(
     const [overview, mList] = await Promise.all([svc.overview("7d"), Promise.resolve(maintenances.list(connectionId))]);
     const apis = overview.filter((a) => a.apiId !== "_unresolved");
 
-    const storedInc = incidents.list(connectionId, 50);
-    const allIncidents = storedInc.length || conn.kind !== "mock" ? storedInc : (svc.demoIncidents?.() ?? []);
+    const allIncidents = incidents.list(connectionId, 50);
     const openIncidents = allIncidents.filter((i) => !i.resolvedAt);
 
     // Construit les 7 derniers jours civils (UTC ISO YYYY-MM-DD).
@@ -291,8 +290,7 @@ export async function metricsRoutes(
     if (!conn) throw new HttpError(404, "Connexion introuvable");
     const svc = metricsFor(req);
 
-    const stored = incidents.list(connectionId, 200);
-    const allInc = stored.length || conn.kind !== "mock" ? stored : (svc.demoIncidents?.() ?? []);
+    const allInc = incidents.list(connectionId, 200);
     const inc = allInc.find((i) => i.id === incidentId);
     if (!inc) throw new HttpError(404, "Incident introuvable");
 
@@ -587,15 +585,12 @@ export async function metricsRoutes(
   });
 
   // Historique des incidents détectés par la surveillance (en cours d'abord, puis du plus récent au plus ancien).
-  // En mode démo, si aucun incident réel n'existe en SQLite, on renvoie les incidents de démonstration.
   app.get("/api/c/:connectionId/incidents", async (req) => {
     const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
     const conn = repo.get(connectionId);
     if (!conn) throw new HttpError(404, "Connexion introuvable");
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
-    const stored = incidents.list(connectionId, limit);
-    if (stored.length || conn.kind !== "mock") return stored;
-    return registry.get(connectionId)?.demoIncidents?.().slice(0, limit) ?? [];
+    return incidents.list(connectionId, limit);
   });
 
   // Déploiements, changements de configuration, échanges de slot, redémarrages, modifications d'API.

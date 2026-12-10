@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useQuery } from "@tanstack/vue-query";
 import { watch } from "vue";
-import { useRouter } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
 
@@ -10,9 +10,18 @@ defineProps<{ statusDot?: string; statusTitle?: string }>();
 const router = useRouter();
 const { data } = useQuery({ queryKey: ["connections"], queryFn: api.connections });
 
-watch(data, (list) => {
-  if (list?.length && !list.some((c) => c.id === connectionId.value)) connectionId.value = list[0]!.id;
-});
+watch(
+  data,
+  (list) => {
+    if (!list) return;
+    if (list.length) {
+      if (!list.some((c) => c.id === connectionId.value)) connectionId.value = list[0]!.id;
+    } else if (connectionId.value) {
+      connectionId.value = "";
+    }
+  },
+  { immediate: true },
+);
 
 function onChange() {
   router.push("/");
@@ -20,7 +29,7 @@ function onChange() {
 </script>
 
 <template>
-  <div class="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800/80" :title="statusTitle">
+  <div v-if="data?.length" class="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800/80" :title="statusTitle">
     <span v-if="statusDot" class="h-2 w-2 shrink-0 rounded-full" :class="statusDot" aria-hidden="true" />
     <select
       v-model="connectionId"
@@ -33,4 +42,12 @@ function onChange() {
       </option>
     </select>
   </div>
+  <RouterLink
+    v-else
+    to="/admin"
+    class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white"
+  >
+    <span class="h-2 w-2 shrink-0 rounded-full bg-slate-300 dark:bg-slate-600" aria-hidden="true" />
+    Aucune connexion
+  </RouterLink>
 </template>

@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import HealthBadge from "../components/HealthBadge.vue";
 import Icon from "../components/layout/Icon.vue";
+import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
@@ -15,6 +16,7 @@ const isFullscreen = ref(false);
 const q = useQuery({
   queryKey: ["status-page", connectionId],
   queryFn: () => api.statusPage(connectionId.value),
+  enabled: computed(() => Boolean(connectionId.value)),
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 
@@ -92,7 +94,8 @@ const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(
     </button>
   </div>
 
-  <SkeletonBlock v-if="q.isPending.value" :rows="4" height="h-64" />
+  <NoConnectionState v-if="!connectionId" />
+  <SkeletonBlock v-else-if="q.isPending.value" :rows="4" height="h-64" />
   <div v-else-if="q.error.value" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/50 dark:text-red-300">
     Erreur: {{ q.error.value.message }}
   </div>
