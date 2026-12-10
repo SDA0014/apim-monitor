@@ -212,6 +212,21 @@ describe("Monitor", () => {
     assert.equal((db.prepare("SELECT COUNT(*) AS n FROM watch_rules").get() as { n: number }).n, 0);
   });
 
+  it("avec enableDemo=true, initialise une connexion de démonstration générique", async () => {
+    const db = openDb(":memory:", "WAL", { enableDemo: true });
+    const repo = new ConnectionRepo(db, randomBytes(32));
+    const conns = repo.list();
+    assert.equal(conns.length, 1);
+    assert.equal(conns[0]!.id, "demo");
+    assert.equal(conns[0]!.kind, "mock");
+    const reg = new MetricsRegistry(repo);
+    const svc = reg.get("demo");
+    assert.ok(svc);
+    const apis = await svc.overview("1h");
+    assert.equal(apis.length, 6);
+    assert.ok(apis.some((a) => a.apiId === "orders-api"));
+  });
+
   it("clôt sans notifier les incidents d'une connexion désactivée", async () => {
     const s = setup();
     s.set("orders", "down", "errors");
@@ -1549,7 +1564,7 @@ describe("sécurité (non-régression audit)", () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "apim-sec-"));
     const prevDataDir = process.env.DATA_DIR;
     process.env.DATA_DIR = tmpDir;
-    const app = await buildApp();
+    const app = await buildApp({ dataDir: tmpDir, enableDemo: false });
     try {
       const healthRes = await app.inject({ method: "GET", url: "/api/health" });
       assert.equal(healthRes.statusCode, 200);

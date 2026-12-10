@@ -266,7 +266,7 @@ function historyDays(r: TestResult): string {
           <div class="flex flex-wrap items-center gap-3">
             <strong class="text-slate-900 dark:text-white">{{ c.name }}</strong>
             <span class="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-              Log Analytics
+              {{ c.kind === "mock" ? "Démo" : "Log Analytics" }}
             </span>
             <span
               v-if="c.allowedIps?.length"

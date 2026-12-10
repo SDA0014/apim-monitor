@@ -19,8 +19,9 @@ const { data } = useQuery({
   refetchInterval: computed(() => (livePaused.value ? false : 30_000)),
 });
 
-const down = computed(() => (data.value ?? []).filter((a) => a.health === "down"));
-const degraded = computed(() => (data.value ?? []).filter((a) => a.health === "degraded"));
+const currentApiId = computed(() => (route.name === "api" ? String(route.params.apiId ?? "") : ""));
+const down = computed(() => (data.value ?? []).filter((a) => a.health === "down" && a.apiId !== currentApiId.value));
+const degraded = computed(() => (data.value ?? []).filter((a) => a.health === "degraded" && a.apiId !== currentApiId.value));
 
 const canNotify = ref(typeof Notification !== "undefined" ? Notification.permission : "denied");
 async function enableNotifications() {

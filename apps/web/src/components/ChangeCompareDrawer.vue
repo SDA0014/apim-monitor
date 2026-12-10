@@ -52,7 +52,7 @@ function renderChart() {
       backgroundColor: "transparent",
       tooltip: { trigger: "axis", backgroundColor: c.tooltipBg, borderColor: c.tooltipBorder, textStyle: { color: c.tooltipText, fontSize: 12 } },
       legend: { data: ["Requêtes", "Erreurs 5xx", "p95 (ms)"], top: 0, textStyle: { color: c.muted, fontSize: 11 } },
-      grid: { left: 42, right: 42, top: 34, bottom: 24 },
+      grid: { left: 42, right: 42, top: 42, bottom: 24 },
       xAxis: { type: "time", axisLine: { lineStyle: { color: c.axisLine } }, axisLabel: { color: c.muted, fontSize: 11 } },
       yAxis: [
         { type: "value", name: "Req.", nameTextStyle: { color: c.muted }, axisLabel: { color: c.muted, fontSize: 11 }, splitLine: { lineStyle: { color: c.gridLine } } },
@@ -68,9 +68,10 @@ function renderChart() {
           itemStyle: { color: c.requests },
           data: data.series.map((p) => [p.t, p.requests]),
           markLine: {
-            symbol: "none",
+            symbol: ["none", "circle"],
+            symbolSize: 6,
             animation: false,
-            data: [{ xAxis: tChange, lineStyle: { color: "#0284c7", type: "dashed", width: 2 }, label: { formatter: "MEP", position: "end" } }],
+            data: [{ xAxis: tChange, name: "Déploiement / changement", lineStyle: { color: "#0284c7", type: "dashed", width: 2 }, itemStyle: { color: "#0284c7" }, label: { show: false } }],
           },
         },
         { name: "Erreurs 5xx", type: "bar", itemStyle: { color: c.err5xx }, data: data.series.map((p) => [p.t, p.errors]) },

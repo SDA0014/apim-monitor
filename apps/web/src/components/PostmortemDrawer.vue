@@ -117,10 +117,16 @@ function downloadMd() {
         </ul>
       </section>
 
-      <section class="space-y-1.5">
-        <h3 class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Aperçu Markdown</h3>
-        <pre class="max-h-72 overflow-auto rounded-xl border border-slate-200 bg-slate-50 p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">{{ q.data.value.markdown }}</pre>
-      </section>
+      <details class="group rounded-xl border border-slate-200 dark:border-slate-800">
+        <summary class="flex cursor-pointer list-none items-center justify-between px-3.5 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          <span class="inline-flex items-center gap-1.5">
+            <Icon name="chevron" class="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+            Aperçu Markdown brut
+          </span>
+          <span class="font-normal normal-case tracking-normal text-slate-400 group-open:hidden">Afficher</span>
+        </summary>
+        <pre class="max-h-72 overflow-auto border-t border-slate-200 bg-slate-50 p-3.5 font-mono text-[11px] leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">{{ q.data.value.markdown }}</pre>
+      </details>
     </div>
   </SlideOver>
 </template>

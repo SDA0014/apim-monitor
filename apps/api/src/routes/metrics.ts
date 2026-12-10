@@ -122,7 +122,8 @@ export async function metricsRoutes(
     const [overview, mList] = await Promise.all([svc.overview("7d"), Promise.resolve(maintenances.list(connectionId))]);
     const apis = overview.filter((a) => a.apiId !== "_unresolved");
 
-    const allIncidents = incidents.list(connectionId, 50);
+    const storedInc = incidents.list(connectionId, 50);
+    const allIncidents = storedInc.length || conn.kind !== "mock" ? storedInc : (svc.demoIncidents?.() ?? []);
     const openIncidents = allIncidents.filter((i) => !i.resolvedAt);
 
     // Construit les 7 derniers jours civils (UTC ISO YYYY-MM-DD).
@@ -290,7 +291,8 @@ export async function metricsRoutes(
     if (!conn) throw new HttpError(404, "Connexion introuvable");
     const svc = metricsFor(req);
 
-    const allInc = incidents.list(connectionId, 200);
+    const stored = incidents.list(connectionId, 200);
+    const allInc = stored.length || conn.kind !== "mock" ? stored : (svc.demoIncidents?.() ?? []);
     const inc = allInc.find((i) => i.id === incidentId);
     if (!inc) throw new HttpError(404, "Incident introuvable");
 
@@ -590,7 +592,9 @@ export async function metricsRoutes(
     const conn = repo.get(connectionId);
     if (!conn) throw new HttpError(404, "Connexion introuvable");
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
-    return incidents.list(connectionId, limit);
+    const stored = incidents.list(connectionId, limit);
+    if (stored.length || conn.kind !== "mock") return stored;
+    return registry.get(connectionId)?.demoIncidents?.().slice(0, limit) ?? [];
   });
 
   // Déploiements, changements de configuration, échanges de slot, redémarrages, modifications d'API.

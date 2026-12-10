@@ -43,41 +43,22 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
 
 <template>
   <div class="space-y-4">
-    <!-- Résumé rapide (mode détaillé) -->
-    <div v-if="!compact" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <div class="card-surface p-3.5">
-        <p class="text-xs text-slate-500 dark:text-slate-400">Subscriptions actives</p>
-        <p class="mt-1 font-mono text-xl font-semibold text-slate-900 dark:text-white">{{ totals.count }}</p>
-      </div>
-      <div class="card-surface p-3.5">
-        <p class="text-xs text-slate-500 dark:text-slate-400">Part du #1 consommateur</p>
-        <p class="mt-1 font-mono text-xl font-semibold text-sky-600 dark:text-sky-400">
-          {{ (totals.topShare * 100).toFixed(1) }} %
-        </p>
-      </div>
-      <div class="card-surface p-3.5">
-        <p class="text-xs text-slate-500 dark:text-slate-400">Throttling (HTTP 429)</p>
-        <p
-          class="mt-1 font-mono text-xl font-semibold"
-          :class="totals.e429 > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-slate-900 dark:text-white'"
-        >
-          {{ fmt(totals.e429) }}
-        </p>
-      </div>
-      <div class="card-surface p-3.5">
-        <p class="text-xs text-slate-500 dark:text-slate-400">Erreurs Auth (401 / 403)</p>
-        <p
-          class="mt-1 font-mono text-xl font-semibold"
-          :class="totals.eAuth > 0 ? 'text-red-600 dark:text-red-400' : 'text-slate-900 dark:text-white'"
-        >
-          {{ fmt(totals.eAuth) }}
-        </p>
-      </div>
-    </div>
-
     <div :class="compact ? '' : 'card-surface p-4 sm:p-5'">
-      <div v-if="!compact" class="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <SearchBox v-model="q" label="Filtrer les consommateurs" placeholder="Subscription, produit ou IP…" />
+      <div v-if="!compact" class="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <SearchBox v-model="q" label="Filtrer les consommateurs" placeholder="Subscription, produit ou IP…" />
+          <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span><strong class="font-mono text-slate-900 dark:text-white">{{ totals.count }}</strong> subscription(s)</span>
+            <span>·</span>
+            <span>#1 <strong class="font-mono text-sky-600 dark:text-sky-400">{{ (totals.topShare * 100).toFixed(1) }} %</strong></span>
+            <span v-if="totals.e429 > 0" class="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:bg-amber-950/70 dark:text-amber-300">
+              {{ fmt(totals.e429) }} × 429
+            </span>
+            <span v-if="totals.eAuth > 0" class="rounded bg-red-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-red-700 dark:bg-red-950/70 dark:text-red-300">
+              {{ fmt(totals.eAuth) }} × Auth
+            </span>
+          </div>
+        </div>
         <div class="flex items-center gap-2 text-xs">
           <span class="text-slate-500 dark:text-slate-400">Trier par :</span>
           <select v-model="sortBy" aria-label="Trier les consommateurs" class="input-surface h-8 px-2.5 text-xs font-medium">

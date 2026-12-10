@@ -197,34 +197,39 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
 </script>
 
 <template>
-  <section class="space-y-6">
-    <!-- Bloc 1 : Configuration SSO Microsoft Entra ID -->
-    <form class="card-surface space-y-4 p-5" @submit.prevent="saveSso.mutate()">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div class="flex flex-wrap items-center gap-2">
-            <h2 class="text-sm font-semibold text-slate-900 dark:text-white">Configuration SSO Microsoft Entra ID</h2>
-            <span
-              class="rounded-full px-2 py-0.5 text-[11px] font-semibold"
-              :class="
-                ssoQ.data.value?.configured
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
-                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
-              "
-            >
-              {{ ssoQ.data.value?.configured ? "Actif & Configuré" : "Non configuré (comptes démo actifs)" }}
-            </span>
-          </div>
-          <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+  <section class="space-y-5">
+    <!-- Bloc 1 : Configuration SSO Microsoft Entra ID (repliable) -->
+    <details class="card-surface group">
+      <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 px-5 py-4">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <Icon name="chevron" class="h-4 w-4 text-slate-400 transition-transform group-open:rotate-90" />
+          <h2 class="text-sm font-semibold text-slate-900 dark:text-white">Configuration SSO Microsoft Entra ID</h2>
+          <span
+            class="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+            :class="
+              ssoQ.data.value?.configured
+                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+            "
+          >
+            {{ ssoQ.data.value?.configured ? "Actif & Configuré" : "Non configuré (comptes démo actifs)" }}
+          </span>
+        </div>
+        <span class="text-xs font-medium text-sky-700 group-open:hidden dark:text-sky-400">Configurer</span>
+        <span class="hidden text-xs font-medium text-slate-400 group-open:inline">Masquer</span>
+      </summary>
+
+      <form class="space-y-4 border-t border-slate-100 p-5 pt-4 dark:border-slate-800" @submit.prevent="saveSso.mutate()">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="text-xs text-slate-500 dark:text-slate-400">
             Renseigne les identifiants de ton App Registration Azure Entra ID (le secret client est chiffré en base SQLite).
           </p>
-        </div>
 
-        <label class="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200">
-          <input v-model="ssoForm.enabled" type="checkbox" class="rounded border-slate-300 text-sky-600" />
-          <span>Activer le SSO Microsoft</span>
-        </label>
-      </div>
+          <label class="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200">
+            <input v-model="ssoForm.enabled" type="checkbox" class="rounded border-slate-300 text-sky-600" />
+            <span>Activer le SSO Microsoft</span>
+          </label>
+        </div>
 
       <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -321,14 +326,15 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
           {{ testSso.isPending.value ? "Test…" : "Tester le Tenant Entra ID" }}
         </button>
       </div>
-    </form>
+      </form>
+    </details>
 
-    <!-- Bloc 2 : Matrice des rôles & Liste des utilisateurs -->
+    <!-- Bloc 2 : Liste des utilisateurs & légende compacte des rôles -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h3 class="text-sm font-semibold text-slate-900 dark:text-white">Utilisateurs &amp; Périmètre d'accès</h3>
         <p class="text-xs text-slate-500 dark:text-slate-400">
-          Les utilisateurs Microsoft Entra ID sont associés automatiquement par adresse e-mail dès leur première connexion.
+          Association auto Entra ID · <strong class="font-medium text-slate-700 dark:text-slate-300">Admin</strong> (complet) · <strong class="font-medium text-slate-700 dark:text-slate-300">Opérateur</strong> (seuils &amp; règles) · <strong class="font-medium text-slate-700 dark:text-slate-300">Lecteur</strong> (consultation).
         </p>
       </div>
       <button
@@ -338,17 +344,6 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
       >
         Ajouter / Pré-enregistrer un utilisateur
       </button>
-    </div>
-
-    <div class="grid gap-3 md:grid-cols-3">
-      <div v-for="role in (['admin', 'operator', 'viewer'] as const)" :key="role" class="card-surface p-4">
-        <span class="inline-block rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="ROLE_META[role].badge">
-          {{ ROLE_META[role].label }}
-        </span>
-        <p class="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-          {{ ROLE_META[role].description }}
-        </p>
-      </div>
     </div>
 
     <!-- Formulaire ajout / édition utilisateur -->
@@ -486,17 +481,17 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
               </button>
             </td>
             <td class="px-4 py-3 text-right">
-              <div class="inline-flex items-center gap-1.5">
+              <div class="inline-flex items-center gap-1">
                 <button
                   type="button"
-                  class="rounded border border-slate-300 px-2 py-1 font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  class="rounded-md px-2 py-1 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                   @click="startEdit(u)"
                 >
                   Modifier
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-slate-300 px-2 py-1 font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  class="rounded-md px-2 py-1 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
                   title="Révoquer toutes les sessions"
                   @click="revoke.mutate(u.id)"
                 >
@@ -504,7 +499,7 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
                 </button>
                 <button
                   type="button"
-                  class="rounded border border-red-300 px-2 py-1 font-medium text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
+                  class="rounded-md px-2 py-1 font-medium text-red-600 transition-colors hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
                   @click="confirmRemove(u)"
                 >
                   Supprimer

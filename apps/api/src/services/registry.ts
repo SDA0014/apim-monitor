@@ -4,6 +4,7 @@ import { HttpError } from "../errors.js";
 import type { ThresholdRepo } from "../thresholds.js";
 import type { MetricsService } from "../types.js";
 import { LogAnalyticsService } from "./logs.service.js";
+import { MockService } from "./mock.service.js";
 
 // Un service de métriques par connexion, créé à la demande et gardé en cache.
 // Toute modification ou suppression d'une connexion doit appeler invalidate().
@@ -38,6 +39,7 @@ export class MetricsRegistry {
     const listApiIpOverrides = this.thresholds
       ? () => this.thresholds!.listApiOverrides(id).map((o) => ({ apiId: o.apiId, allowedIps: o.thresholds.allowedIps }))
       : () => [];
+    if (conn.kind === "mock") return new MockService(this.includeActor, getThresholds, listApiIpOverrides);
 
     const creds = this.repo.credentials(id);
     if (conn.auth === "service_principal" && !creds) {

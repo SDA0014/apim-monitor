@@ -58,7 +58,9 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE", "PATCH"]);
 const HTML_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
-export async function buildApp() {
+export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } = {}) {
+  const dataDir = opts.dataDir ?? config.DATA_DIR;
+  const enableDemo = opts.enableDemo ?? config.ENABLE_DEMO;
   const app = Fastify({ logger: true, trustProxy, bodyLimit: 512 * 1024 });
   await app.register(cors, { origin: config.WEB_ORIGIN, credentials: true, methods: ["GET", "POST", "PUT", "DELETE"] });
 
@@ -110,9 +112,9 @@ export async function buildApp() {
     );
   }
 
-  const db = openDb(config.DATA_DIR, config.SQLITE_JOURNAL_MODE);
+  const db = openDb(dataDir, config.SQLITE_JOURNAL_MODE, { enableDemo });
   app.addHook("onClose", async () => db.close());
-  const key = loadSecretKey({ env: config.APP_SECRET_KEY, dataDir: config.DATA_DIR, production: isProduction });
+  const key = loadSecretKey({ env: config.APP_SECRET_KEY, dataDir, production: isProduction });
   const repo = new ConnectionRepo(db, key);
   const thresholds = new ThresholdRepo(db);
   const registry = new MetricsRegistry(repo, config.EVENTS_SHOW_ACTOR, thresholds);

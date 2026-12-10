@@ -19,7 +19,7 @@ Au premier démarrage, l'application est vierge : rendez-vous dans **Administrat
 ## Brancher une APIM (page Administration)
 Les APIM se gèrent depuis l'interface (**Administration** > *Ajouter une connexion*), pas dans `.env`:
 1. Activer les *diagnostic settings* d'APIM vers un workspace Log Analytics (table `ApiManagementGatewayLogs`, mode resource-specific).
-2. Donner le rôle **Log Analytics Reader** sur le workspace à l'identité utilisée (service principal, ou identité de la machine via `az login` / identité managée).
+2. Donner le rôle **Log Analytics Reader** sur le workspace à l'identité utilisée (service principal, ou identité de la machine via `az login` / identité managée — voir [docs/IDENTITE_MANAGEE_AZURE.md](./docs/IDENTITE_MANAGEE_AZURE.md)).
 3. Renseigner le workspace ID (et tenant / client / secret pour un service principal). **Enregistrer et tester** affiche l'historique réellement disponible.
 
 Les secrets sont chiffrés (AES-256-GCM) dans la base SQLite et ne sont jamais renvoyés à l'interface. Le sélecteur en haut à droite change de connexion.
@@ -73,7 +73,7 @@ Deux modes sont disponibles (voir le guide complet [docs/DOCKER.md](./docs/DOCKE
 
 `APP_SECRET_KEY` (et `ADMIN_TOKEN` si vous n'utilisez pas uniquement Entra ID) sont obligatoires en production ; `WEB_ORIGIN` / `PUBLIC_URL` doivent correspondre à l'URL publique pour CORS et la protection CSRF. Conservez **1 seule instance** sur le volume `/data` et **sauvegardez `APP_SECRET_KEY` séparément** : sans elle, les secrets stockés en base SQLite sont illisibles.
 
-Déploiement Azure : [docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md](./docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md) · [docs/DEPLOY_AZURE.md](./docs/DEPLOY_AZURE.md).
+Déploiement Azure & identité : [docs/IDENTITE_MANAGEE_AZURE.md](./docs/IDENTITE_MANAGEE_AZURE.md) · [docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md](./docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md) · [docs/DEPLOY_AZURE.md](./docs/DEPLOY_AZURE.md).
 
 ## Prochaines étapes
 - Relier chaque API à sa Function App (via le backend APIM) pour des changements ciblés par API

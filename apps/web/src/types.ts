@@ -135,7 +135,7 @@ export type HealthThresholds = {
   scope?: "default" | "connection" | "api";
 };
 
-export type ConnectionKind = "loganalytics";
+export type ConnectionKind = "mock" | "loganalytics";
 export type AuthMode = "host" | "service_principal";
 export type ConnectionOption = { id: string; name: string; kind: ConnectionKind };
 export type AdminConnection = {

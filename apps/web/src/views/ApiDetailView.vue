@@ -243,11 +243,19 @@ function inspectOperationErrors(op: string) {
             <li>• <strong>Attribution :</strong> {{ diagnostic.origin }}</li>
             <li v-if="diagnostic.cur.failingOperations?.length">
               • <strong>Route(s) en anomalie (15 min) :</strong>{{ " " }}
-              <span v-for="(fop, idx) in diagnostic.cur.failingOperations" :key="fop.operation">
+              <span v-for="(fop, idx) in diagnostic.cur.failingOperations.slice(0, 2)" :key="fop.operation">
                 <template v-if="idx > 0">, </template>
                 <code class="font-mono font-semibold">{{ fop.operation }}</code>
                 ({{ fop.errors }}/{{ fop.requests }} · {{ (fop.errorRate * 100).toFixed(1) }} %)
               </span>
+              <button
+                v-if="diagnostic.cur.failingOperations.length > 2"
+                type="button"
+                class="ml-1 font-medium text-sky-700 hover:underline dark:text-sky-400"
+                @click="tab = 'operations'"
+              >
+                +{{ diagnostic.cur.failingOperations.length - 2 }} autre(s)
+              </button>
             </li>
             <li v-if="diagnostic.recentChange">
               • <strong>Changement corrélé :</strong> {{ CHANGE_LABEL[diagnostic.recentChange.kind] }} sur
@@ -516,12 +524,12 @@ function inspectOperationErrors(op: string) {
         <table class="w-full min-w-[720px] text-xs">
           <thead class="border-b border-slate-200 text-left text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <tr>
-              <th class="py-2 font-medium">Heure</th>
-              <th class="py-2 font-medium">Opération</th>
-              <th class="py-2 font-medium">APIM → Back</th>
-              <th class="py-2 text-right font-medium">Durée (APIM / Back)</th>
-              <th class="py-2 font-medium">Erreur / Détail</th>
-              <th class="py-2 font-medium">Trace</th>
+              <th class="whitespace-nowrap py-2 pr-3 font-medium">Heure</th>
+              <th class="whitespace-nowrap px-3 py-2 font-medium">Opération</th>
+              <th class="whitespace-nowrap px-3 py-2 font-medium">APIM → Back</th>
+              <th class="whitespace-nowrap px-3 py-2 text-right font-medium">Durée (APIM / Back)</th>
+              <th class="px-3 py-2 font-medium">Erreur / Détail</th>
+              <th class="whitespace-nowrap py-2 pl-3 font-medium">Trace</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
@@ -531,9 +539,9 @@ function inspectOperationErrors(op: string) {
               class="cursor-pointer transition-colors hover:bg-sky-50/60 dark:hover:bg-sky-950/30"
               @click="activeCorrelationId = r.correlationId"
             >
-              <td class="whitespace-nowrap py-2 tabular-nums text-slate-500 dark:text-slate-400">{{ hhmmss(r.time) }}</td>
-              <td class="py-2 font-mono font-medium">{{ r.operation }}</td>
-              <td class="py-2 font-mono">
+              <td class="whitespace-nowrap py-2 pr-3 tabular-nums text-slate-500 dark:text-slate-400">{{ hhmmss(r.time) }}</td>
+              <td class="whitespace-nowrap px-3 py-2 font-mono font-medium">{{ r.operation }}</td>
+              <td class="whitespace-nowrap px-3 py-2 font-mono">
                 <span
                   class="rounded px-1.5 py-0.5 font-semibold"
                   :class="r.responseCode >= 500 ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300' : r.responseCode >= 400 ? 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'"
@@ -542,12 +550,12 @@ function inspectOperationErrors(op: string) {
                 </span>
                 <span v-if="r.backendResponseCode !== null" class="ml-1 text-slate-400">→ {{ r.backendResponseCode }}</span>
               </td>
-              <td class="py-2 text-right tabular-nums">
+              <td class="whitespace-nowrap px-3 py-2 text-right tabular-nums">
                 <span class="font-medium">{{ r.totalTimeMs }} ms</span>
                 <span class="ml-1 text-slate-400">({{ r.gatewayTimeMs }} / {{ r.backendTimeMs }})</span>
               </td>
-              <td class="max-w-xs truncate py-2 text-slate-600 dark:text-slate-300">{{ r.errorMessage ?? r.errorReason ?? "—" }}</td>
-              <td class="py-2 font-mono text-sky-700 underline dark:text-sky-400">{{ r.correlationId.slice(0, 8) }}…</td>
+              <td class="max-w-xs truncate px-3 py-2 text-slate-600 dark:text-slate-300">{{ r.errorMessage ?? r.errorReason ?? "—" }}</td>
+              <td class="whitespace-nowrap py-2 pl-3 font-mono text-sky-700 underline dark:text-sky-400">{{ r.correlationId.slice(0, 8) }}…</td>
             </tr>
           </tbody>
         </table>

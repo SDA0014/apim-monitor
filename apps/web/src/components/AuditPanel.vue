@@ -87,31 +87,31 @@ async function handleExport() {
 </script>
 
 <template>
-  <section class="space-y-5">
-    <!-- Indicateurs 24h -->
-    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <div class="card-surface p-4">
-        <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Événements conservés</p>
-        <p class="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-white">
+  <section class="space-y-4">
+    <!-- Bandeau d'indicateurs compact -->
+    <div class="card-surface grid grid-cols-2 divide-y divide-slate-100 sm:grid-cols-4 sm:divide-x sm:divide-y-0 dark:divide-slate-800">
+      <div class="px-4 py-3">
+        <p class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Événements conservés</p>
+        <p class="mt-0.5 font-mono text-xl font-semibold text-slate-900 dark:text-white">
           {{ stats ? stats.total.toLocaleString("fr-FR") : "—" }}
         </p>
       </div>
-      <div class="card-surface p-4">
-        <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Activité (24 h)</p>
-        <p class="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-white">
+      <div class="px-4 py-3">
+        <p class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Activité (24 h)</p>
+        <p class="mt-0.5 font-mono text-xl font-semibold text-slate-900 dark:text-white">
           {{ stats ? stats.last24h.toLocaleString("fr-FR") : "—" }}
         </p>
       </div>
-      <div class="card-surface p-4">
-        <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Connexions réussies (24 h)</p>
-        <p class="mt-1 font-mono text-2xl font-semibold text-sky-600 dark:text-sky-400">
+      <div class="px-4 py-3">
+        <p class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Connexions réussies (24 h)</p>
+        <p class="mt-0.5 font-mono text-xl font-semibold text-sky-600 dark:text-sky-400">
           {{ stats ? stats.logins24h.toLocaleString("fr-FR") : "—" }}
         </p>
       </div>
-      <div class="card-surface p-4">
-        <p class="text-xs font-medium text-slate-500 dark:text-slate-400">Échecs / refus (24 h)</p>
+      <div class="px-4 py-3">
+        <p class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Échecs / refus (24 h)</p>
         <p
-          class="mt-1 font-mono text-2xl font-semibold"
+          class="mt-0.5 font-mono text-xl font-semibold"
           :class="(stats?.failures24h ?? 0) > 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-600 dark:text-emerald-400'"
         >
           {{ stats ? stats.failures24h.toLocaleString("fr-FR") : "—" }}
@@ -119,59 +119,43 @@ async function handleExport() {
       </div>
     </div>
 
-    <!-- Barre de filtres & actions -->
-    <div class="card-surface space-y-3 p-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2">
-          <SearchBox v-model="q" label="Rechercher dans le journal d'audit" placeholder="Utilisateur, action, cible…" />
-          <select v-model="status" aria-label="Filtrer par statut" class="input-surface h-9 px-2.5 text-xs font-medium">
-            <option value="all">Tous les statuts</option>
-            <option value="ok">Succès uniquement</option>
-            <option value="error">Échecs uniquement</option>
-          </select>
-        </div>
-
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-            @click="auditQ.refetch()"
-          >
-            <span :class="auditQ.isFetching.value ? 'animate-spin' : ''"><Icon name="refresh" class="h-3.5 w-3.5" /></span>
-            <span>Actualiser</span>
-          </button>
-          <button
-            type="button"
-            :disabled="exporting"
-            class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-            @click="handleExport"
-          >
-            <Icon name="download" class="h-3.5 w-3.5" />
-            <span>{{ exporting ? "Export…" : "Exporter CSV" }}</span>
-          </button>
-        </div>
+    <!-- Barre de filtres & actions sur une seule ligne -->
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <SearchBox v-model="q" label="Rechercher dans le journal d'audit" placeholder="Utilisateur, action, cible…" />
+        <select v-model="category" aria-label="Filtrer par catégorie" class="input-surface h-8 px-2.5 text-xs font-medium">
+          <option v-for="cat in CATEGORIES" :key="cat.id" :value="cat.id">
+            {{ cat.id === 'all' ? 'Toutes catégories' : cat.label }}
+          </option>
+        </select>
+        <select v-model="status" aria-label="Filtrer par statut" class="input-surface h-8 px-2.5 text-xs font-medium">
+          <option value="all">Tous statuts</option>
+          <option value="ok">Succès</option>
+          <option value="error">Échecs</option>
+        </select>
       </div>
 
-      <!-- Pastilles catégories -->
-      <div class="flex flex-wrap gap-1.5">
+      <div class="flex items-center gap-2">
         <button
-          v-for="cat in CATEGORIES"
-          :key="cat.id"
           type="button"
-          class="rounded-full border px-2.5 py-1 text-xs font-medium transition-colors"
-          :class="
-            category === cat.id
-              ? 'border-sky-500 bg-sky-50 text-sky-800 dark:border-sky-600 dark:bg-sky-950/60 dark:text-sky-300'
-              : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
-          "
-          @click="category = cat.id"
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+          @click="auditQ.refetch()"
         >
-          {{ cat.label }}
+          <span :class="auditQ.isFetching.value ? 'animate-spin' : ''"><Icon name="refresh" class="h-3.5 w-3.5" /></span>
+          <span>Actualiser</span>
+        </button>
+        <button
+          type="button"
+          :disabled="exporting"
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-sky-600 px-3 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          @click="handleExport"
+        >
+          <Icon name="download" class="h-3.5 w-3.5" />
+          <span>{{ exporting ? "Export…" : "CSV" }}</span>
         </button>
       </div>
-
-      <p v-if="exportErr" class="text-xs text-red-600 dark:text-red-400">{{ exportErr }}</p>
     </div>
+    <p v-if="exportErr" class="text-xs text-red-600 dark:text-red-400">{{ exportErr }}</p>
 
     <!-- Tableau du journal -->
     <div class="card-surface overflow-x-auto">
@@ -192,22 +176,24 @@ async function handleExport() {
             </td>
           </tr>
           <tr v-for="e in items" :key="e.id" class="align-top hover:bg-slate-50/50 dark:hover:bg-slate-900/40">
-            <td class="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+            <td class="whitespace-nowrap px-4 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
               {{ fmtDate(e.at) }}
             </td>
-            <td class="px-4 py-3">
-              <p class="font-semibold text-slate-900 dark:text-white">{{ e.actorName }}</p>
-              <p v-if="e.actorEmail" class="font-mono text-[11px] text-slate-500 dark:text-slate-400">{{ e.actorEmail }}</p>
-              <p class="mt-0.5 text-[10px] text-slate-400">
-                {{ e.actorRole }} · {{ e.authMode }}<span v-if="e.ip"> · {{ e.ip }}</span>
+            <td class="px-4 py-2.5">
+              <p class="font-semibold text-slate-900 dark:text-white">
+                {{ e.actorName }}
+                <span class="ml-1 font-normal text-[10px] text-slate-400">({{ e.actorRole }})</span>
+              </p>
+              <p class="font-mono text-[11px] text-slate-400">
+                {{ e.actorEmail ?? e.authMode }}<span v-if="e.ip"> · {{ e.ip }}</span>
               </p>
             </td>
-            <td class="whitespace-nowrap px-4 py-3">
+            <td class="whitespace-nowrap px-4 py-2.5">
               <span class="rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="CAT_BADGE[e.category]?.cls">
                 {{ CAT_BADGE[e.category]?.label ?? e.category }}
               </span>
             </td>
-            <td class="px-4 py-3">
+            <td class="px-4 py-2.5">
               <p class="font-medium text-slate-800 dark:text-slate-200">{{ e.summary }}</p>
               <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                 <code class="font-mono">{{ e.action }}</code>

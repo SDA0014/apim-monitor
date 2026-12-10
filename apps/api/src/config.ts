@@ -4,6 +4,8 @@ const schema = z.object({
   NODE_ENV: z.string().default("development"),
   PORT: z.coerce.number().default(3000),
   WEB_ORIGIN: z.string().default("http://localhost:5173"),
+  // Active la connexion de démonstration (données fictives génériques). Désactivé par défaut pour démarrer vierge.
+  ENABLE_DEMO: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   // Dossier de la base SQLite (et de la clé de chiffrement en dev).
   DATA_DIR: z.string().default("./data"),
   // Mode de journalisation SQLite: WAL en local/disque bloc, DELETE ou TRUNCATE recommandé sur Azure Files (SMB).

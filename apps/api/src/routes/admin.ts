@@ -649,11 +649,15 @@ export async function adminRoutes(
       let history: HistoryInfo | null = null;
       try {
         const svc = registry.build(id);
-        if (!(svc instanceof LogAnalyticsService)) throw new HttpError(404, "Connexion introuvable");
-        history = await svc.history();
-        message = history.rows
-          ? `${history.rows.toLocaleString("fr-FR")} requêtes, ${history.apis} API, du ${history.firstAt} au ${history.lastAt}`
-          : "Connexion OK mais aucune donnée dans ApiManagementGatewayLogs: vérifier les diagnostic settings de l'APIM";
+        if (conn.kind === "mock") {
+          message = "Connexion de démonstration active (données fictives génériques)";
+        } else {
+          if (!(svc instanceof LogAnalyticsService)) throw new HttpError(404, "Connexion introuvable");
+          history = await svc.history();
+          message = history.rows
+            ? `${history.rows.toLocaleString("fr-FR")} requêtes, ${history.apis} API, du ${history.firstAt} au ${history.lastAt}`
+            : "Connexion OK mais aucune donnée dans ApiManagementGatewayLogs: vérifier les diagnostic settings de l'APIM";
+        }
       } catch (e) {
         ok = false;
         // L'administrateur a besoin du détail Azure; le client normal, lui, ne le voit jamais.

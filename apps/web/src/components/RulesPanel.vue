@@ -417,10 +417,10 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
             En pause
           </span>
 
-          <div class="ml-auto flex flex-wrap gap-1.5 text-xs">
+          <div class="ml-auto flex flex-wrap gap-1 text-xs">
             <button
               type="button"
-              class="rounded-md border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              class="rounded-md px-2 py-1 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
               :disabled="testResults[r.id] === 'running'"
               @click="runTest(r.id)"
             >
@@ -428,21 +428,21 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
             </button>
             <button
               type="button"
-              class="rounded-md border border-slate-300 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              class="rounded-md px-2 py-1 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
               @click="toggleEnabled.mutate(r)"
             >
               {{ r.enabled ? "Pause" : "Activer" }}
             </button>
             <button
               type="button"
-              class="rounded-md border border-slate-300 px-2.5 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              class="rounded-md px-2 py-1 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
               @click="startEdit(r)"
             >
               Modifier
             </button>
             <button
               type="button"
-              class="rounded-md border border-red-300 px-2.5 py-1 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/40"
+              class="rounded-md px-2 py-1 font-medium text-red-600 transition-colors hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
               @click="confirmRemove(r)"
             >
               Supprimer

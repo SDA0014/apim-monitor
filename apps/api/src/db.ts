@@ -2,10 +2,16 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+export const DEMO_CONNECTION_ID = "demo";
+
 export type SqliteJournalMode = "WAL" | "DELETE" | "TRUNCATE";
 
 // dataDir = ":memory:" pour les tests.
-export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"): DatabaseSync {
+export function openDb(
+  dataDir: string,
+  journalMode: SqliteJournalMode = "WAL",
+  opts: { enableDemo?: boolean } = {},
+): DatabaseSync {
   if (dataDir !== ":memory:") mkdirSync(dataDir, { recursive: true });
   const db = new DatabaseSync(dataDir === ":memory:" ? ":memory:" : join(dataDir, "apim-monitor.db"));
   db.exec(`
@@ -16,7 +22,7 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
     CREATE TABLE IF NOT EXISTS connections (
       id                TEXT PRIMARY KEY,
       name              TEXT NOT NULL UNIQUE,
-      kind              TEXT NOT NULL DEFAULT 'loganalytics' CHECK (kind IN ('loganalytics')),
+      kind              TEXT NOT NULL DEFAULT 'loganalytics' CHECK (kind IN ('mock', 'loganalytics')),
       workspace_id      TEXT,
       auth              TEXT NOT NULL DEFAULT 'host' CHECK (auth IN ('host', 'service_principal')),
       tenant_id         TEXT,
@@ -229,6 +235,41 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
     db.exec("ALTER TABLE connections ADD COLUMN activity_workspace_id TEXT");
   }
 
+  // Migration: autoriser kind = 'mock' sur une base créée sans mode démo.
+  const connSql = (
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'connections'").get() as unknown as { sql?: string } | undefined
+  )?.sql;
+  if (connSql && !connSql.includes("'mock'")) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE connections_new (
+        id                    TEXT PRIMARY KEY,
+        name                  TEXT NOT NULL UNIQUE,
+        kind                  TEXT NOT NULL DEFAULT 'loganalytics' CHECK (kind IN ('mock', 'loganalytics')),
+        workspace_id          TEXT,
+        activity_workspace_id TEXT,
+        auth                  TEXT NOT NULL DEFAULT 'host' CHECK (auth IN ('host', 'service_principal')),
+        tenant_id             TEXT,
+        client_id             TEXT,
+        client_secret_enc     TEXT,
+        enabled               INTEGER NOT NULL DEFAULT 1,
+        builtin               INTEGER NOT NULL DEFAULT 0,
+        created_at            TEXT NOT NULL,
+        updated_at            TEXT NOT NULL,
+        last_test_at          TEXT,
+        last_test_ok          INTEGER,
+        last_test_message     TEXT
+      );
+      INSERT INTO connections_new
+        (id, name, kind, workspace_id, activity_workspace_id, auth, tenant_id, client_id, client_secret_enc, enabled, builtin, created_at, updated_at, last_test_at, last_test_ok, last_test_message)
+      SELECT id, name, kind, workspace_id, activity_workspace_id, auth, tenant_id, client_id, client_secret_enc, enabled, builtin, created_at, updated_at, last_test_at, last_test_ok, last_test_message
+      FROM connections;
+      DROP TABLE connections;
+      ALTER TABLE connections_new RENAME TO connections;
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
   // Migration: base créée avant l'option "notifier les changements".
   const cols = db.prepare("PRAGMA table_info(channels)").all() as unknown as { name: string }[];
   if (!cols.some((c) => c.name === "notify_changes")) {
@@ -287,8 +328,51 @@ export function openDb(dataDir: string, journalMode: SqliteJournalMode = "WAL"):
     }
   }
 
-  // Nettoie d'éventuelles anciennes connexions de démo si la base existait avant.
-  db.prepare("DELETE FROM connections WHERE builtin = 1 OR kind = 'mock'").run();
+  if (opts.enableDemo) {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO connections (id, name, kind, builtin, created_at, updated_at)
+       VALUES (?, 'Démo (données fictives)', 'mock', 1, ?, ?)`,
+    ).run(DEMO_CONNECTION_ID, now, now);
+
+    const demoApp = db.prepare(
+      `INSERT OR IGNORE INTO function_apps (id, connection_id, name, resource_id, api_ids, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const rid = (n: string) =>
+      `/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-apim-demo/providers/microsoft.insights/components/${n}`;
+    for (const [n, apis] of [
+      ["func-orders-prd", ["orders-api", "inventory-api"]],
+      ["func-payments-prd", ["payments-api"]],
+      ["func-catalog-prd", ["catalog-api", "auth-api", "notifications-api"]],
+    ] as const) {
+      demoApp.run(`demo-${n}`, DEMO_CONNECTION_ID, n, rid(n), JSON.stringify(apis), now, now);
+    }
+
+    const demoRule = db.prepare(
+      `INSERT OR IGNORE INTO watch_rules
+        (id, connection_id, name, family, metric, target, api_id, threshold, window_range, severity, notify_teams, enabled, created_at, updated_at, last_eval_at, last_triggered, last_value, last_summary)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const [id, name, family, metric, target, apiId, threshold, windowRange, severity, triggered, val, summary] of [
+      ["demo-rule-1", "Pic d'erreurs 502 sur orders-api", "apim", "status_code", "502", "orders-api", 100, "1h", "down", 1, 1120, "1 120 réponses HTTP 502 (seuil > 100)"],
+      ["demo-rule-2", "Exceptions SqlException backend", "backend", "exception_type", "SqlException", "orders-api", 50, "1h", "degraded", 1, 3210, "3 210 exceptions SqlException (seuil > 50)"],
+      ["demo-rule-3", "Latence POST /v1/orders > 800 ms", "apim", "operation_latency", "POST /v1/orders", "orders-api", 800, "1h", "info", 1, 1846, "p95 = 1 846 ms (seuil > 800 ms)"],
+      ["demo-rule-4", "Échec de slot swap", "activity", "failed_change", null, null, 1, "7d", "down", 1, 1, "1 changement en échec sur 7 j"],
+    ] as const) {
+      demoRule.run(id, DEMO_CONNECTION_ID, name, family, metric, target, apiId, threshold, windowRange, severity, now, now, now, triggered, val, summary);
+    }
+
+    const start = new Date(Date.now() - 30 * 60_000).toISOString();
+    const end = new Date(Date.now() + 90 * 60_000).toISOString();
+    db.prepare(
+      `INSERT OR IGNORE INTO maintenances (id, connection_id, api_id, reason, starts_at, ends_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run("demo-maint-1", DEMO_CONNECTION_ID, "inventory-api", "Indexation base SQL inventaire", start, end, now);
+  } else {
+    // Nettoie d'éventuelles anciennes connexions de démo si la base démarre vierge.
+    db.prepare("DELETE FROM connections WHERE builtin = 1 OR kind = 'mock'").run();
+  }
 
   return db;
 }
