@@ -1,7 +1,8 @@
 // Miroir de apps/api/src/types.ts
 export type Range = "1h" | "6h" | "24h" | "7d";
+export type RuleWindow = "5m" | "15m" | Range;
 export type Health = "ok" | "degraded" | "down" | "unknown";
-export type HealthReason = "errors" | "operation_errors" | "latency" | "traffic_drop" | "silence";
+export type HealthReason = "errors" | "operation_errors" | "latency" | "traffic_drop" | "silence" | "probe_failed";
 
 export type OperationAnomaly = {
   operation: string;
@@ -95,6 +96,10 @@ export type GatewayRequestLog = {
   gatewayTimeMs: number;
   correlationId: string;
   callerIp?: string | null;
+  subscription?: string | null;
+  product?: string | null;
+  requestSize?: number | null;
+  responseSize?: number | null;
   errorSource: string | null;
   errorReason: string | null;
   errorMessage: string | null;
@@ -122,6 +127,15 @@ export type TraceResult = {
   linkedApps: string[];
 };
 
+export type AlertSchedule = {
+  enabled: boolean;
+  timezone: string;
+  days: number[];
+  startTime: string;
+  endTime: string;
+  bypassOnDown?: boolean;
+};
+
 export type HealthThresholds = {
   downErrorRate: number;
   degradedErrorRate: number;
@@ -131,6 +145,15 @@ export type HealthThresholds = {
   errorCodes?: string[];
   ignoredCodes?: number[];
   allowedIps?: string[];
+  enableErrors?: boolean;
+  enableLatency?: boolean;
+  enableTrafficDrop?: boolean;
+  enableSilence?: boolean;
+  enableOperationErrors?: boolean;
+  confirmChecks?: number | null;
+  resolveChecks?: number | null;
+  runbookUrl?: string | null;
+  customMessage?: string | null;
   custom?: boolean;
   scope?: "default" | "connection" | "api";
 };
@@ -173,6 +196,21 @@ export type TestResult = {
   history: { firstAt: string | null; lastAt: string | null; rows: number; apis: number } | null;
 };
 
+export type ExternalTicketInfo = {
+  ticketId: string;
+  channelId: string;
+  channelName: string;
+  url: string | null;
+};
+
+export type IncidentNote = {
+  id: string;
+  incidentId: string;
+  author: string;
+  content: string;
+  createdAt: string;
+};
+
 export type Incident = {
   id: string;
   connectionId: string;
@@ -181,9 +219,90 @@ export type Incident = {
   reason: string | null;
   startedAt: string;
   resolvedAt: string | null;
+  acknowledgedAt: string | null;
+  acknowledgedBy: string | null;
+  resolvedBy: string | null;
+  notesCount?: number;
+  externalTicket?: ExternalTicketInfo | null;
 };
 export type MinSeverity = "degraded" | "down";
-export type ChannelKind = "teams" | "slack" | "webhook";
+export type ChannelKind = "teams" | "slack" | "discord" | "pagerduty" | "freshservice" | "email" | "webhook";
+export type SmtpSecurity = "starttls" | "tls" | "none";
+
+export type EmailChannelConfig = {
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: SmtpSecurity;
+  smtpUser: string | null;
+  from: string;
+  to: string[];
+};
+
+export type FsLevel = { priority: 1 | 2 | 3 | 4; urgency: 1 | 2 | 3; impact: 1 | 2 | 3 };
+export type FsPriorityMap = { down: FsLevel; degraded: FsLevel; info: FsLevel };
+
+export type FreshserviceCustomization = {
+  subjectTemplate: string | null;
+  descriptionIntro: string | null;
+  priorityMap: FsPriorityMap;
+  ticketType: "Incident" | "Service Request" | null;
+  category: string | null;
+  subCategory: string | null;
+  itemCategory: string | null;
+  departmentId: number | null;
+  workspaceId: number | null;
+  responderId: number | null;
+  customFields: Record<string, string>;
+};
+
+export type FreshserviceChannelConfig = {
+  mode: "tickets_v2" | "webhook";
+  domain: string;
+  requesterEmail: string | null;
+  groupId: number | null;
+  autoResolve: boolean;
+  tags: string[];
+} & FreshserviceCustomization;
+
+export type FsPreviewSample = "down" | "degraded" | "rule" | "test";
+export type FreshservicePreviewInput = {
+  mode: "tickets_v2" | "webhook";
+  domain: string | null;
+  requesterEmail: string | null;
+  groupId: number | null;
+  tags: string[];
+} & FreshserviceCustomization;
+export type FreshservicePreviewResult = {
+  mode: "tickets_v2" | "webhook";
+  target: string;
+  payload: Record<string, unknown> & { subject: string };
+};
+
+export type TeamsChannelConfig = {
+  titleTemplate: string | null;
+  headerText: string | null;
+  footerText: string | null;
+  mentions: string[];
+  mentionOnRecovery: boolean;
+};
+
+export type TeamsPreviewSample = "down" | "degraded" | "resolved" | "rule" | "change" | "test";
+
+// Carte Adaptive renvoyée par l'aperçu (sous-ensemble utile au rendu).
+export type TeamsCardElement = {
+  type: string;
+  text?: string;
+  weight?: string;
+  size?: string;
+  color?: string;
+  isSubtle?: boolean;
+  separator?: boolean;
+  facts?: { title: string; value: string }[];
+};
+export type TeamsCardPayload = {
+  attachments: { content: { body: TeamsCardElement[]; actions?: { type: string; title: string; url: string }[] } }[];
+};
+
 export type Channel = {
   id: string;
   name: string;
@@ -191,19 +310,98 @@ export type Channel = {
   host: string;
   minSeverity: MinSeverity;
   enabled: boolean;
+  notifyIncidents: boolean;
+  notifyRecovery: boolean;
   notifyChanges: boolean;
+  connectionFilter: string[];
   apiFilter: string[];
+  schedule: AlertSchedule | null;
+  hasUrl: boolean;
+  hasSecret: boolean;
+  emailConfig?: EmailChannelConfig;
+  freshserviceConfig?: FreshserviceChannelConfig;
+  teamsConfig?: TeamsChannelConfig;
+  webhookConfig?: {
+    authHeaderName: string | null;
+    hasAuthHeader: boolean;
+    hasHmacSecret: boolean;
+    customHeaders: Record<string, string>;
+  };
   createdAt: string;
   lastStatus: { at: string; ok: boolean; message: string } | null;
 };
+
+export type ChannelSummary = {
+  id: string;
+  name: string;
+  kind: ChannelKind;
+  minSeverity: MinSeverity;
+  notifyIncidents: boolean;
+  notifyRecovery: boolean;
+  notifyChanges: boolean;
+  apiFilter: string[];
+  hasSchedule: boolean;
+};
+
 export type ChannelInput = {
   name: string;
   kind: ChannelKind;
   url?: string;
   minSeverity: MinSeverity;
   enabled: boolean;
+  notifyIncidents: boolean;
+  notifyRecovery: boolean;
   notifyChanges: boolean;
+  connectionFilter?: string[];
   apiFilter?: string[];
+  schedule?: AlertSchedule | null;
+  email?: {
+    smtpHost: string;
+    smtpPort: number;
+    smtpSecurity: SmtpSecurity;
+    smtpUser?: string | null;
+    smtpPass?: string | null;
+    clearSmtpPass?: boolean;
+    from: string;
+    to: string[];
+  };
+  pagerduty?: {
+    routingKey?: string | null;
+  };
+  freshservice?: {
+    mode: "tickets_v2" | "webhook";
+    domain?: string | null;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+    requesterEmail?: string | null;
+    groupId?: number | null;
+    autoResolve?: boolean;
+    tags?: string[];
+  } & Partial<FreshserviceCustomization>;
+  webhook?: {
+    authHeaderName?: string | null;
+    authHeaderValue?: string | null;
+    clearAuthHeader?: boolean;
+    hmacSecret?: string | null;
+    clearHmacSecret?: boolean;
+    customHeaders?: Record<string, string>;
+  };
+  teams?: TeamsChannelConfig;
+};
+
+export type NotificationLog = {
+  id: string;
+  channelId: string | null;
+  channelName: string;
+  channelKind: ChannelKind | string;
+  eventType: string;
+  connectionId: string | null;
+  apiId: string | null;
+  severity: string | null;
+  summary: string;
+  ok: boolean;
+  errorMessage: string | null;
+  sentAt: string;
 };
 
 export type MaintenanceWindow = {
@@ -232,24 +430,145 @@ export type StatusPageDay = {
   errors: number;
 };
 
+export type ErrorBudgetSummary = {
+  sloTargetPct: number;
+  windowDays: number;
+  totalRequests: number;
+  totalErrors5xx: number;
+  availabilityPct: number;
+  allowedErrors: number;
+  remainingPct: number;
+  burnRate: number;
+};
+
+export type ProbeMethod = "GET" | "HEAD" | "POST";
+
+export type SyntheticProbe = {
+  id: string;
+  connectionId: string;
+  apiId: string;
+  name: string;
+  url: string;
+  method: ProbeMethod;
+  hasHeaders: boolean;
+  headerKeys: string[];
+  expectedStatus: number;
+  maxLatencyMs: number;
+  intervalSeconds: number;
+  timeoutMs: number;
+  enabled: boolean;
+  lastCheckedAt: string | null;
+  lastOk: boolean | null;
+  lastStatus: number | null;
+  lastLatencyMs: number | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type SyntheticProbeInput = {
+  apiId: string;
+  name: string;
+  url: string;
+  method: ProbeMethod;
+  headers?: Record<string, string>;
+  clearHeaders?: boolean;
+  expectedStatus: number;
+  maxLatencyMs: number;
+  intervalSeconds: number;
+  timeoutMs: number;
+  enabled: boolean;
+};
+
+export type ProbeResult = {
+  id: number;
+  probeId: string;
+  checkedAt: string;
+  ok: boolean;
+  statusCode: number | null;
+  latencyMs: number;
+  error: string | null;
+};
+
+export type SyntheticProbeWithResults = SyntheticProbe & {
+  recentResults: ProbeResult[];
+};
+
+export type StatusShareToken = {
+  id: string;
+  connectionId: string;
+  label: string;
+  createdBy: string;
+  expiresAt: string | null;
+  createdAt: string;
+};
+
 export type StatusPageData = {
   connectionName: string;
   generatedAt: string;
+  daysWindow?: 7 | 30 | 90;
   sloTarget: number;
   globalAvailability7d: number;
+  globalAvailabilityPeriod?: number;
+  errorBudget?: ErrorBudgetSummary;
+  probesSummary?: {
+    total: number;
+    ok: number;
+    failing: number;
+    list: {
+      id: string;
+      apiId: string;
+      name: string;
+      lastCheckedAt: string | null;
+      lastOk: boolean | null;
+      lastStatus: number | null;
+      lastLatencyMs: number | null;
+      lastError: string | null;
+    }[];
+  };
   overallStatus: "operational" | "degraded" | "major_outage" | "maintenance";
   apis: {
     apiId: string;
     health: Health;
     healthReason: HealthReason | null;
     availability7d: number;
+    availabilityPeriod?: number;
     p95Ms: number;
     requests7d: number;
+    requestsPeriod?: number;
     inMaintenance: boolean;
     days: StatusPageDay[];
   }[];
   openIncidents: Incident[];
   maintenances: MaintenanceWindow[];
+};
+
+export type PublicStatusPageData = StatusPageData & { shareLabel: string };
+
+export type GlobalConnectionOverview = {
+  id: string;
+  name: string;
+  kind: ConnectionKind;
+  status: "operational" | "degraded" | "major_outage" | "maintenance" | "unreachable";
+  totalApis: number;
+  healthyApis: number;
+  degradedApis: number;
+  downApis: number;
+  unknownApis: number;
+  openIncidentsCount: number;
+  totalRequests: number;
+  totalErrors: number;
+  avgP95Ms: number;
+  availability: number;
+  probesTotal: number;
+  failingProbes: number;
+  error: string | null;
+};
+
+export type GlobalOverviewResponse = {
+  generatedAt: string;
+  range: Range;
+  connections: GlobalConnectionOverview[];
 };
 
 export type ChangeCompareSide = {
@@ -281,6 +600,8 @@ export type ChangeCompareResult = {
 export type IncidentReport = {
   incident: Incident;
   durationMinutes: number;
+  mttaMinutes: number | null;
+  notes: IncidentNote[];
   topOperations: OperationSummary[];
   correlatedChanges: ChangeEvent[];
   topExceptions: { app: string; type: string; count: number; lastAt: string; where: string | null }[];
@@ -409,6 +730,9 @@ export type AuditCategory =
   | "threshold"
   | "rule"
   | "maintenance"
+  | "incident"
+  | "probe"
+  | "status_share"
   | "user"
   | "sso";
 
@@ -551,10 +875,21 @@ export type TopologyData = {
 };
 
 export type RuleFamily = "apim" | "backend" | "activity";
+export type RuleOperator = "gte" | "gt" | "lte" | "lt";
 export type RuleMetric =
   | "status_code"
+  | "status_code_rate"
   | "operation_errors"
+  | "operation_error_rate"
   | "operation_latency"
+  | "api_error_rate"
+  | "api_availability"
+  | "api_latency_p95"
+  | "api_latency_p99"
+  | "api_requests"
+  | "consumer_errors"
+  | "consumer_throttling"
+  | "consumer_auth_errors"
   | "exception_type"
   | "dependency_failures"
   | "dependency_latency"
@@ -572,10 +907,18 @@ export type WatchRule = {
   metric: RuleMetric;
   target: string | null;
   apiId: string | null;
+  operator: RuleOperator;
   threshold: number;
-  windowRange: Range;
+  windowRange: RuleWindow;
   severity: RuleSeverity;
   notifyTeams: boolean;
+  channelIds: string[];
+  confirmChecks: number;
+  cooldownMinutes: number;
+  lastTriggeredAt: string | null;
+  schedule: AlertSchedule | null;
+  runbookUrl: string | null;
+  customMessage: string | null;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -588,10 +931,17 @@ export type WatchRuleInput = {
   metric: RuleMetric;
   target?: string | null;
   apiId?: string | null;
+  operator?: RuleOperator;
   threshold: number;
-  windowRange: Range;
+  windowRange: RuleWindow;
   severity: RuleSeverity;
   notifyTeams: boolean;
+  channelIds?: string[];
+  confirmChecks?: number;
+  cooldownMinutes?: number;
+  schedule?: AlertSchedule | null;
+  runbookUrl?: string | null;
+  customMessage?: string | null;
   enabled: boolean;
 };
 

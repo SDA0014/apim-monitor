@@ -3,20 +3,27 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { AuditCategory, AuditRepo } from "../audit.js";
 import { resolvePrincipal, resolveRequestPrincipal } from "../auth.js";
-import type { ChannelRepo } from "../channels.js";
+import type { ChannelInput, ChannelRepo } from "../channels.js";
 import { APP_INSIGHTS_RESOURCE_ID, type FunctionAppRepo } from "../functionApps.js";
 import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction } from "../config.js";
 import type { ConnectionInput, ConnectionRepo } from "../connections.js";
 import { HttpError } from "../errors.js";
 import { ERROR_CODE_TOKEN_RE } from "../httpCodes.js";
 import { isValidIpEntry, MAX_ALLOWED_IPS, normalizeIpList } from "../ipFilter.js";
+import type { IncidentRepo } from "../incidents.js";
 import type { MaintenanceRepo } from "../maintenances.js";
 import { LogAnalyticsService, type HistoryInfo } from "../services/logs.service.js";
-import { assertAllowedChannelUrl, type TeamsNotifier } from "../notify.js";
+import { assertAllowedChannelUrl, assertValidFreshserviceDomain, PAGERDUTY_EVENTS_URL, type TeamsNotifier } from "../notify.js";
+import { runSyntheticProbe, type SyntheticProbeRepo } from "../probes.js";
+import type { StatusShareRepo } from "../rollups.js";
 import { evaluateRule } from "../ruleEngine.js";
 import { FAMILY_METRICS, type RuleMetric, type WatchRuleRepo } from "../rules.js";
 import type { MetricsRegistry } from "../services/registry.js";
 import { createRateLimiter } from "../rateLimit.js";
+import { validateAlertSchedule } from "../schedule.js";
+import { validateSmtpConfig } from "../smtp.js";
+import { buildTeamsPreview, normalizeTeamsConfig, parseMention } from "../teamsCard.js";
+import { buildFreshservicePreview, CUSTOM_FIELD_KEY_RE, MAX_CUSTOM_FIELDS, normalizeFsCustomization } from "../freshserviceCustom.js";
 import type { SsoSettingsRepo } from "../ssoSettings.js";
 import type { ThresholdRepo } from "../thresholds.js";
 import { canAccessConnection, hasPermission, ROLE_PERMISSIONS, type Permission, type UserRepo } from "../users.js";
@@ -112,6 +119,19 @@ function assertConnectionAccess(
   }
 }
 
+function resolveActorName(req: FastifyRequest, users?: UserRepo, ssoSettings?: SsoSettingsRepo): string {
+  const adminGroup = ssoSettings?.getRuntime().adminGroup ?? config.ENTRA_ADMIN_GROUP;
+  if (users) {
+    try {
+      const p = resolveRequestPrincipal(req, users, adminGroup ?? undefined);
+      if (p) return p.email ? `${p.displayName} (${p.email})` : p.displayName;
+    } catch {
+      // ignore
+    }
+  }
+  return req.headers.authorization?.startsWith("Bearer ") ? "Jeton Admin" : "Opérateur";
+}
+
 function logAction(
   req: FastifyRequest,
   opts: {
@@ -156,15 +176,244 @@ function logAction(
   });
 }
 
+const headerNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[A-Za-z0-9-]+$/, "Nom d'en-tête HTTP invalide");
+
+const scheduleSchema = z
+  .object({
+    enabled: z.boolean(),
+    timezone: z.string().trim().min(1).max(64).default("Europe/Paris"),
+    days: z.array(z.number().int().min(1).max(7)).max(7).default([1, 2, 3, 4, 5]),
+    startTime: z.string().trim().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Heure attendue : HH:MM"),
+    endTime: z.string().trim().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Heure attendue : HH:MM"),
+    bypassOnDown: z.boolean().optional().default(true),
+  })
+  .transform((v) => validateAlertSchedule(v))
+  .nullable()
+  .optional();
+
+const runbookUrlSchema = z
+  .string()
+  .trim()
+  .max(512)
+  .url("URL de runbook invalide")
+  .refine((u) => /^https?:\/\//i.test(u), "L'URL du runbook doit utiliser http:// ou https://")
+  .nullable()
+  .optional()
+  .or(z.literal(""));
+
+const teamsCustomSchema = z.object({
+  titleTemplate: z.string().max(200).nullable().optional(),
+  headerText: z.string().max(1000).nullable().optional(),
+  footerText: z.string().max(1000).nullable().optional(),
+  mentions: z
+    .array(z.string().trim().max(200).refine((m) => parseMention(m) !== null, "Mention invalide (attendu : e-mail ou « Nom <e-mail> »)"))
+    .max(20)
+    .optional()
+    .default([]),
+  mentionOnRecovery: z.boolean().optional().default(false),
+});
+
+const fsLevelSchema = z.object({
+  priority: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+  urgency: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  impact: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+});
+const optId = z.coerce.number().int().positive().nullable().optional();
+const optText = z.string().trim().max(255).nullable().optional();
+// Personnalisation des tickets (objet, introduction, priorités, classification, champs personnalisés).
+const fsCustomSchema = {
+  subjectTemplate: z.string().max(250).nullable().optional(),
+  descriptionIntro: z.string().max(2000).nullable().optional(),
+  priorityMap: z.object({ down: fsLevelSchema, degraded: fsLevelSchema, info: fsLevelSchema }).optional(),
+  ticketType: z.enum(["Incident", "Service Request"]).nullable().optional(),
+  category: optText,
+  subCategory: optText,
+  itemCategory: optText,
+  departmentId: optId,
+  workspaceId: optId,
+  responderId: optId,
+  customFields: z
+    .record(z.string(), z.string().max(500))
+    .optional()
+    .refine(
+      (rec) => !rec || (Object.keys(rec).length <= MAX_CUSTOM_FIELDS && Object.keys(rec).every((k) => CUSTOM_FIELD_KEY_RE.test(k))),
+      `Champs personnalisés invalides (${MAX_CUSTOM_FIELDS} max, nom : lettres, chiffres et _)`,
+    ),
+};
+
 const channelSchema = z.object({
   name: z.string().trim().min(1).max(60),
-  kind: z.enum(["teams", "slack", "webhook"]).default("teams"),
+  kind: z.enum(["teams", "slack", "discord", "pagerduty", "freshservice", "email", "webhook"]).default("teams"),
   url: z.string().trim().max(2048).optional(), // absent à la modification = on garde l'ancienne
   minSeverity: z.enum(["degraded", "down"]).default("degraded"),
   enabled: z.boolean().default(true),
+  notifyIncidents: z.boolean().default(true),
+  notifyRecovery: z.boolean().default(true),
   notifyChanges: z.boolean().default(false),
+  connectionFilter: z.array(z.string().max(64)).max(50).default([]).transform((a) => [...new Set(a)]),
   apiFilter: z.array(z.string().regex(/^[\w.\-]{1,128}$/)).max(50).default([]).transform((a) => [...new Set(a)]),
+  schedule: scheduleSchema,
+  email: z
+    .object({
+      smtpHost: z.string().trim().min(1).max(255),
+      smtpPort: z.coerce.number().int().min(1).max(65535).default(587),
+      smtpSecurity: z.enum(["starttls", "tls", "none"]).default("starttls"),
+      smtpUser: z.string().trim().max(160).nullable().optional(),
+      smtpPass: z.string().max(512).nullable().optional(),
+      clearSmtpPass: z.boolean().optional().default(false),
+      from: z.string().trim().email("Adresse expéditeur invalide").max(254),
+      to: z.array(z.string().trim().email("Adresse destinataire invalide").max(254)).min(1).max(20),
+    })
+    .optional(),
+  pagerduty: z
+    .object({
+      routingKey: z.string().trim().max(128).nullable().optional(),
+    })
+    .optional(),
+  freshservice: z
+    .object({
+      mode: z.enum(["tickets_v2", "webhook"]).default("tickets_v2"),
+      domain: z.string().trim().max(128).nullable().optional(),
+      apiKey: z.string().trim().max(256).nullable().optional(),
+      clearApiKey: z.boolean().optional().default(false),
+      requesterEmail: z.string().trim().email("Adresse demandeur Freshservice invalide").max(254).nullable().optional().or(z.literal("")),
+      groupId: z.coerce.number().int().positive().nullable().optional(),
+      autoResolve: z.boolean().optional().default(true),
+      tags: z.array(z.string().trim().min(1).max(40)).max(10).optional().default([]),
+      ...fsCustomSchema,
+    })
+    .optional(),
+  webhook: z
+    .object({
+      authHeaderName: headerNameSchema.nullable().optional().or(z.literal("")),
+      authHeaderValue: z.string().max(512).nullable().optional(),
+      clearAuthHeader: z.boolean().optional().default(false),
+      hmacSecret: z.string().max(512).nullable().optional(),
+      clearHmacSecret: z.boolean().optional().default(false),
+      customHeaders: z
+        .record(z.string(), z.string())
+        .optional()
+        .refine((rec) => {
+          if (!rec) return true;
+          const entries = Object.entries(rec);
+          if (entries.length > 15) return false;
+          return entries.every(
+            ([k, v]) => /^[A-Za-z0-9-]{1,64}$/.test(k) && v.length <= 512 && !/[\r\n\0]/.test(k) && !/[\r\n\0]/.test(v),
+          );
+        }, "En-têtes personnalisés invalides"),
+    })
+    .optional(),
+  teams: teamsCustomSchema.optional(),
 });
+
+function validateAndComputeChannelHost(
+  input: z.infer<typeof channelSchema>,
+  existing?: { kind: string; hasUrl: boolean; hasSecret: boolean },
+): { channelInput: ChannelInput; host: string | undefined } {
+  if (input.kind === "email") {
+    if (!input.email) throw new HttpError(400, "Configuration SMTP requise pour un canal e-mail");
+    const valid = validateSmtpConfig({
+      host: input.email.smtpHost,
+      port: input.email.smtpPort,
+      security: input.email.smtpSecurity,
+      user: input.email.smtpUser,
+      pass: input.email.smtpPass,
+      from: input.email.from,
+      to: input.email.to,
+    });
+    const host = `${valid.host}:${valid.port} (${valid.to.length} dest.)`;
+    return {
+      channelInput: {
+        ...input,
+        url: undefined,
+        email: { ...input.email, smtpHost: valid.host, from: valid.from, to: valid.to },
+      },
+      host,
+    };
+  }
+
+  if (input.kind === "pagerduty") {
+    const rk = input.pagerduty?.routingKey?.trim();
+    const hasExistingKey = existing?.kind === "pagerduty" && existing.hasSecret;
+    if (!rk && !hasExistingKey) {
+      throw new HttpError(400, "Clé d'intégration (routing key) PagerDuty requise");
+    }
+    if (rk && !/^[a-zA-Z0-9]{20,64}$/.test(rk)) {
+      throw new HttpError(400, "Clé PagerDuty invalide (20 à 64 caractères alphanumériques attendus)");
+    }
+    return {
+      channelInput: { ...input, url: undefined },
+      host: new URL(PAGERDUTY_EVENTS_URL).hostname,
+    };
+  }
+
+  if (input.kind === "freshservice") {
+    const fs = input.freshservice;
+    if (!fs) throw new HttpError(400, "Configuration Freshservice requise");
+    if (fs.mode === "tickets_v2") {
+      const domain = assertValidFreshserviceDomain(fs.domain ?? "");
+      if (!fs.requesterEmail) throw new HttpError(400, "E-mail du demandeur requis pour créer des tickets Freshservice");
+      const hasKey = Boolean(fs.apiKey?.trim()) || (existing?.kind === "freshservice" && existing.hasSecret && !fs.clearApiKey);
+      if (!hasKey) throw new HttpError(400, "Clé API Freshservice requise");
+      return {
+        channelInput: {
+          ...input,
+          url: undefined,
+          freshservice: {
+            ...fs,
+            domain,
+            requesterEmail: fs.requesterEmail || null,
+          },
+        },
+        host: domain,
+      };
+    }
+    // mode === "webhook" (Workflow Automator / Alert Management)
+    const needsUrl = !existing || existing.kind !== "freshservice" || !existing.hasUrl;
+    if (needsUrl && !input.url) throw new HttpError(400, "URL Webhook Freshservice requise");
+    const host = input.url
+      ? assertAllowedChannelUrl(input.url, "webhook", config.WEBHOOK_ALLOWED_HOSTS).hostname
+      : undefined;
+    const domain = fs.domain?.trim() ? assertValidFreshserviceDomain(fs.domain) : "";
+    return {
+      channelInput: {
+        ...input,
+        freshservice: {
+          ...fs,
+          domain,
+          requesterEmail: fs.requesterEmail || null,
+        },
+      },
+      host,
+    };
+  }
+
+  // teams, slack, discord, webhook
+  const needsUrl = !existing || existing.kind === "email" || existing.kind === "pagerduty" || !existing.hasUrl;
+  if (needsUrl && !input.url) {
+    throw new HttpError(400, "URL du webhook requise");
+  }
+  const host = input.url
+    ? assertAllowedChannelUrl(input.url, input.kind, config.WEBHOOK_ALLOWED_HOSTS).hostname
+    : undefined;
+  return {
+    channelInput: {
+      ...input,
+      webhook: input.webhook
+        ? {
+            ...input.webhook,
+            authHeaderName: input.webhook.authHeaderName || null,
+          }
+        : undefined,
+    },
+    host,
+  };
+}
 
 const maintenanceSchema = z
   .object({
@@ -194,6 +443,15 @@ const thresholdsSchema = z
     errorCodes: z.array(z.string().regex(ERROR_CODE_TOKEN_RE, "Code HTTP invalide")).max(20).optional().default(["5xx"]),
     ignoredCodes: z.array(z.number().int().min(100).max(599)).max(30).optional().default([]),
     allowedIps: allowedIpsSchema.optional().default([]),
+    enableErrors: z.boolean().optional().default(true),
+    enableLatency: z.boolean().optional().default(true),
+    enableTrafficDrop: z.boolean().optional().default(true),
+    enableSilence: z.boolean().optional().default(true),
+    enableOperationErrors: z.boolean().optional().default(true),
+    confirmChecks: z.number().int().min(1).max(20).nullable().optional().default(null),
+    resolveChecks: z.number().int().min(1).max(20).nullable().optional().default(null),
+    runbookUrl: runbookUrlSchema,
+    customMessage: z.string().trim().max(300).nullable().optional(),
   })
   .refine((v) => v.degradedErrorRate < v.downErrorRate, {
     message: "Le seuil dégradé doit être inférieur au seuil de panne",
@@ -206,8 +464,18 @@ const ruleSchema = z
     family: z.enum(["apim", "backend", "activity"]),
     metric: z.enum([
       "status_code",
+      "status_code_rate",
       "operation_errors",
+      "operation_error_rate",
       "operation_latency",
+      "api_error_rate",
+      "api_availability",
+      "api_latency_p95",
+      "api_latency_p99",
+      "api_requests",
+      "consumer_errors",
+      "consumer_throttling",
+      "consumer_auth_errors",
       "exception_type",
       "dependency_failures",
       "dependency_latency",
@@ -218,10 +486,17 @@ const ruleSchema = z
     ]),
     target: z.string().trim().max(120).nullable().optional(),
     apiId: z.string().trim().regex(/^[\w.\-]{1,128}$/).nullable().optional().or(z.literal("")),
+    operator: z.enum(["gte", "gt", "lte", "lt"]).optional().default("gte"),
     threshold: z.number().min(0).max(1_000_000),
-    windowRange: z.enum(["1h", "6h", "24h", "7d"]).default("1h"),
+    windowRange: z.enum(["5m", "15m", "1h", "6h", "24h", "7d"]).default("1h"),
     severity: z.enum(["info", "degraded", "down"]).default("degraded"),
     notifyTeams: z.boolean().default(true),
+    channelIds: z.array(z.string().max(64)).max(30).optional().default([]).transform((a) => [...new Set(a)]),
+    confirmChecks: z.coerce.number().int().min(1).max(10).optional().default(1),
+    cooldownMinutes: z.coerce.number().int().min(0).max(1440).optional().default(0),
+    schedule: scheduleSchema,
+    runbookUrl: runbookUrlSchema,
+    customMessage: z.string().trim().max(300).nullable().optional(),
     enabled: z.boolean().default(true),
   })
   .refine((v) => (FAMILY_METRICS[v.family] as readonly RuleMetric[]).includes(v.metric), {
@@ -240,12 +515,15 @@ export async function adminRoutes(
     thresholds: ThresholdRepo;
     rules: WatchRuleRepo;
     maintenances: MaintenanceRepo;
+    incidents?: IncidentRepo;
+    probes?: SyntheticProbeRepo;
+    statusShares?: StatusShareRepo;
     users?: UserRepo;
     ssoSettings?: SsoSettingsRepo;
     audit?: AuditRepo;
   },
 ) {
-  const { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, users, ssoSettings, audit } = opts;
+  const { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, incidents, probes, statusShares, users, ssoSettings, audit } = opts;
   const idOf = (req: FastifyRequest) => z.object({ id: z.string().max(64) }).parse(req.params).id;
 
   // Permet à l'interface de savoir comment l'accès est protégé (SSO Microsoft/Entra, démo, jeton, ou ouvert en dev).
@@ -531,14 +809,28 @@ export async function adminRoutes(
       return { ok, message };
     });
 
-    // --- Canaux de notification (Teams) ---
+    // --- Canaux de notification (Teams, Slack, Discord, PagerDuty, E-mail, Webhook) ---
     secured.get("/api/admin/channels", { preHandler: requirePerm("channels:write") }, async () => channels.list());
+
+    secured.get("/api/admin/channels/logs", { preHandler: requirePerm("channels:write") }, async (req) => {
+      const q = z
+        .object({
+          channelId: z.string().max(64).optional(),
+          status: z.enum(["all", "ok", "error"]).default("all"),
+          limit: z.coerce.number().int().min(1).max(200).default(50),
+        })
+        .parse(req.query);
+      return channels.listLogs({
+        channelId: q.channelId || undefined,
+        ok: q.status === "all" ? undefined : q.status === "ok",
+        limit: q.limit,
+      });
+    });
 
     secured.post("/api/admin/channels", { preHandler: requirePerm("channels:write") }, async (req, reply) => {
       const input = channelSchema.parse(req.body);
-      if (!input.url) throw new HttpError(400, "URL du webhook requise");
-      const host = assertAllowedChannelUrl(input.url, input.kind, config.WEBHOOK_ALLOWED_HOSTS).hostname;
-      const created = channels.create({ ...input, url: input.url }, host);
+      const { channelInput, host } = validateAndComputeChannelHost(input);
+      const created = channels.create(channelInput, host ?? "");
       logAction(req, {
         audit,
         users,
@@ -548,17 +840,26 @@ export async function adminRoutes(
         targetType: "channel",
         targetId: created.id,
         targetName: created.name,
-        summary: `Création canal « ${created.name} » (${created.kind} · ${host})`,
-        meta: { kind: created.kind, host, minSeverity: created.minSeverity, enabled: created.enabled },
+        summary: `Création canal « ${created.name} » (${created.kind} · ${created.host})`,
+        meta: {
+          kind: created.kind,
+          host: created.host,
+          minSeverity: created.minSeverity,
+          enabled: created.enabled,
+          connectionFilter: created.connectionFilter,
+          apiFilter: created.apiFilter,
+        },
       });
       return reply.code(201).send(created);
     });
 
     secured.put("/api/admin/channels/:id", { preHandler: requirePerm("channels:write") }, async (req) => {
       const id = idOf(req);
+      const existing = channels.get(id);
+      if (!existing) throw new HttpError(404, "Canal introuvable");
       const input = channelSchema.parse(req.body);
-      const host = input.url ? assertAllowedChannelUrl(input.url, input.kind, config.WEBHOOK_ALLOWED_HOSTS).hostname : undefined;
-      const updated = channels.update(id, input, host);
+      const { channelInput, host } = validateAndComputeChannelHost(input, existing);
+      const updated = channels.update(id, channelInput, host);
       if (!updated) throw new HttpError(404, "Canal introuvable");
       logAction(req, {
         audit,
@@ -570,7 +871,35 @@ export async function adminRoutes(
         targetId: id,
         targetName: updated.name,
         summary: `Modification canal « ${updated.name} »`,
-        meta: { kind: updated.kind, host: updated.host, minSeverity: updated.minSeverity, enabled: updated.enabled },
+        meta: {
+          kind: updated.kind,
+          host: updated.host,
+          minSeverity: updated.minSeverity,
+          enabled: updated.enabled,
+          connectionFilter: updated.connectionFilter,
+          apiFilter: updated.apiFilter,
+        },
+      });
+      return updated;
+    });
+
+    // Suspendre / réactiver un canal : les envois automatiques s'arrêtent, la configuration est conservée.
+    secured.post("/api/admin/channels/:id/enabled", { preHandler: requirePerm("channels:write") }, async (req) => {
+      const id = idOf(req);
+      const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
+      const updated = channels.setEnabled(id, enabled);
+      if (!updated) throw new HttpError(404, "Canal introuvable");
+      logAction(req, {
+        audit,
+        users,
+        ssoSettings,
+        category: "channel",
+        action: enabled ? "channel.resume" : "channel.suspend",
+        targetType: "channel",
+        targetId: id,
+        targetName: updated.name,
+        summary: `${enabled ? "Réactivation" : "Suspension"} du canal « ${updated.name} »`,
+        meta: { enabled },
       });
       return updated;
     });
@@ -591,6 +920,52 @@ export async function adminRoutes(
         summary: `Suppression canal « ${existing?.name ?? id} »`,
       });
       return reply.code(204).send();
+    });
+
+    // Aperçu de la carte Teams telle qu'elle serait envoyée (même code que l'envoi réel, données d'exemple).
+    secured.post("/api/admin/channels/teams-preview", { preHandler: requirePerm("channels:write") }, async (req) => {
+      const body = z
+        .object({
+          sample: z.enum(["down", "degraded", "resolved", "rule", "change", "test"]).default("down"),
+          teams: teamsCustomSchema.optional(),
+        })
+        .parse(req.body);
+      const publicUrl = (config.PUBLIC_URL ?? config.WEB_ORIGIN).replace(/\/$/, "");
+      return buildTeamsPreview(body.sample, normalizeTeamsConfig(body.teams), publicUrl);
+    });
+
+    // Aperçu du ticket Freshservice (ou du JSON Webhook) tel qu'il serait envoyé, avec des données d'exemple.
+    secured.post("/api/admin/channels/freshservice-preview", { preHandler: requirePerm("channels:write") }, async (req) => {
+      const body = z
+        .object({
+          sample: z.enum(["down", "degraded", "rule", "test"]).default("down"),
+          freshservice: z
+            .object({
+              mode: z.enum(["tickets_v2", "webhook"]).default("tickets_v2"),
+              domain: z.string().trim().max(128).nullable().optional(),
+              requesterEmail: z.string().trim().max(254).nullable().optional(),
+              groupId: optId,
+              tags: z.array(z.string().trim().min(1).max(40)).max(10).optional().default([]),
+              ...fsCustomSchema,
+            })
+            .default({ mode: "tickets_v2", tags: [] }),
+        })
+        .parse(req.body);
+      const f = body.freshservice;
+      const publicUrl = (config.PUBLIC_URL ?? config.WEB_ORIGIN).replace(/\/$/, "");
+      return buildFreshservicePreview(
+        body.sample,
+        {
+          mode: f.mode,
+          domain: f.domain ?? "",
+          requesterEmail: f.requesterEmail || null,
+          groupId: f.groupId ?? null,
+          autoResolve: true,
+          tags: f.tags,
+          ...normalizeFsCustomization(f),
+        },
+        publicUrl,
+      );
     });
 
     // Envoie un message de test: l'erreur est renvoyée à l'administrateur pour qu'il corrige le canal.
@@ -789,7 +1164,7 @@ export async function adminRoutes(
       const id = idOf(req);
       if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
       const input = ruleSchema.parse(req.body);
-      const created = rules.create(id, { ...input, apiId: input.apiId || null });
+      const created = rules.create(id, { ...input, apiId: input.apiId || null, runbookUrl: input.runbookUrl || null });
       logAction(req, {
         audit,
         users,
@@ -799,8 +1174,8 @@ export async function adminRoutes(
         targetType: "rule",
         targetId: created.id,
         targetName: created.name,
-        summary: `Création règle « ${created.name} » (${created.metric} >= ${created.threshold})`,
-        meta: { apiId: created.apiId, family: created.family, metric: created.metric, severity: created.severity },
+        summary: `Création règle « ${created.name} » (${created.metric} ${created.operator} ${created.threshold})`,
+        meta: { apiId: created.apiId, family: created.family, metric: created.metric, operator: created.operator, severity: created.severity },
       });
       return reply.code(201).send(created);
     });
@@ -811,7 +1186,7 @@ export async function adminRoutes(
       if (!existing) throw new HttpError(404, "Règle introuvable");
       assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
       const input = ruleSchema.parse(req.body);
-      const updated = rules.update(id, { ...input, apiId: input.apiId || null });
+      const updated = rules.update(id, { ...input, apiId: input.apiId || null, runbookUrl: input.runbookUrl || null });
       if (!updated) throw new HttpError(404, "Règle introuvable");
       logAction(req, {
         audit,
@@ -1108,11 +1483,250 @@ export async function adminRoutes(
       });
     }
 
+    // --- Prise en charge, clôture et notes d'investigation sur incidents ---
+    if (incidents) {
+      secured.post("/api/admin/incidents/:incidentId/acknowledge", async (req) => {
+        const { incidentId } = z.object({ incidentId: z.string().max(100) }).parse(req.params);
+        const existing = incidents.get(incidentId);
+        if (!existing) throw new HttpError(404, "Incident introuvable");
+        assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+        const actor = resolveActorName(req, users, ssoSettings);
+        const updated = incidents.acknowledge(incidentId, actor)!;
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "incident",
+          action: "incident.acknowledge",
+          targetType: "incident",
+          targetId: incidentId,
+          targetName: existing.apiId,
+          summary: `Prise en charge incident sur ${existing.apiId} par ${actor}`,
+        });
+        return updated;
+      });
+
+      secured.post("/api/admin/incidents/:incidentId/resolve", async (req) => {
+        const { incidentId } = z.object({ incidentId: z.string().max(100) }).parse(req.params);
+        const existing = incidents.get(incidentId);
+        if (!existing) throw new HttpError(404, "Incident introuvable");
+        assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+        const actor = resolveActorName(req, users, ssoSettings);
+        const updated = incidents.resolveManual(incidentId, actor)!;
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "incident",
+          action: "incident.resolve",
+          targetType: "incident",
+          targetId: incidentId,
+          targetName: existing.apiId,
+          summary: `Clôture manuelle incident sur ${existing.apiId} par ${actor}`,
+        });
+        return updated;
+      });
+
+      secured.post("/api/admin/incidents/:incidentId/notes", async (req, reply) => {
+        const { incidentId } = z.object({ incidentId: z.string().max(100) }).parse(req.params);
+        const existing = incidents.get(incidentId);
+        if (!existing) throw new HttpError(404, "Incident introuvable");
+        assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+        const { content } = z.object({ content: z.string().trim().min(1).max(2000) }).parse(req.body);
+        const actor = resolveActorName(req, users, ssoSettings);
+        const note = incidents.addNote(incidentId, actor, content);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "incident",
+          action: "incident.note",
+          targetType: "incident",
+          targetId: incidentId,
+          targetName: existing.apiId,
+          summary: `Note ajoutée sur l'incident ${existing.apiId}`,
+        });
+        return reply.code(201).send(note);
+      });
+    }
+
+    // --- Sondes synthétiques (Health Checks actifs) ---
+    if (probes) {
+      const probeSchema = z.object({
+        apiId: z.string().trim().regex(/^[\w.\-]{1,128}$/, "Identifiant API invalide"),
+        name: z.string().trim().min(1).max(80),
+        url: z.string().trim().url("URL de sonde invalide").max(512),
+        method: z.enum(["GET", "HEAD", "POST"]).default("GET"),
+        headers: z.record(headerNameSchema, z.string().max(512)).optional(),
+        clearHeaders: z.boolean().optional(),
+        expectedStatus: z.coerce.number().int().min(100).max(599).default(200),
+        maxLatencyMs: z.coerce.number().int().min(50).max(60_000).default(3000),
+        intervalSeconds: z.coerce.number().int().min(30).max(3600).default(60),
+        timeoutMs: z.coerce.number().int().min(500).max(30_000).default(5000),
+        enabled: z.boolean().default(true),
+      });
+
+      secured.get("/api/admin/connections/:id/probes", async (req) => {
+        const id = idOf(req);
+        if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+        return probes.list(id);
+      });
+
+      secured.post("/api/admin/connections/:id/probes", async (req, reply) => {
+        const id = idOf(req);
+        if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+        const input = probeSchema.parse(req.body);
+        const created = probes.create({ connectionId: id, ...input });
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "probe",
+          action: "probe.create",
+          targetType: "probe",
+          targetId: created.id,
+          targetName: created.name,
+          summary: `Création sonde synthétique « ${created.name} » (${created.apiId})`,
+        });
+        return reply.code(201).send(created);
+      });
+
+      secured.put("/api/admin/probes/:probeId", async (req) => {
+        const { probeId } = z.object({ probeId: z.string().max(64) }).parse(req.params);
+        const existing = probes.get(probeId);
+        if (!existing) throw new HttpError(404, "Sonde introuvable");
+        assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+        const input = probeSchema.partial().parse(req.body);
+        const updated = probes.update(probeId, input)!;
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "probe",
+          action: "probe.update",
+          targetType: "probe",
+          targetId: probeId,
+          targetName: updated.name,
+          summary: `Mise à jour sonde synthétique « ${updated.name} »`,
+        });
+        return updated;
+      });
+
+      secured.delete("/api/admin/probes/:probeId", async (req, reply) => {
+        const { probeId } = z.object({ probeId: z.string().max(64) }).parse(req.params);
+        const existing = probes.get(probeId);
+        if (!existing) throw new HttpError(404, "Sonde introuvable");
+        assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+        probes.delete(probeId);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "probe",
+          action: "probe.delete",
+          targetType: "probe",
+          targetId: probeId,
+          targetName: existing.name,
+          summary: `Suppression sonde synthétique « ${existing.name} »`,
+        });
+        return reply.code(204).send();
+      });
+
+      secured.post("/api/admin/probes/:probeId/run", { preHandler: testRateLimit }, async (req) => {
+        const { probeId } = z.object({ probeId: z.string().max(64) }).parse(req.params);
+        const existing = probes.get(probeId);
+        if (!existing) throw new HttpError(404, "Sonde introuvable");
+        assertConnectionAccess(req, users, ssoSettings, existing.connectionId);
+        const headers = probes.getDecryptedHeaders(probeId);
+        const res = await runSyntheticProbe(existing, headers);
+        const savedResult = probes.recordResult(probeId, res);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "probe",
+          action: "probe.run",
+          targetType: "probe",
+          targetId: probeId,
+          targetName: existing.name,
+          summary: `Exécution sonde « ${existing.name} » : ${res.ok ? "OK" : "Échec"} (${res.latencyMs} ms)`,
+          status: res.ok ? "ok" : "error",
+        });
+        return { probe: probes.get(probeId), result: savedResult };
+      });
+    }
+
+    // --- Jetons de partage public de la page Statut ---
+    if (statusShares) {
+      secured.get("/api/admin/connections/:id/status-shares", async (req) => {
+        const id = idOf(req);
+        if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+        return statusShares.list(id);
+      });
+
+      secured.post("/api/admin/connections/:id/status-shares", async (req, reply) => {
+        const id = idOf(req);
+        if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+        const input = z
+          .object({
+            label: z.string().trim().min(1).max(80),
+            expiresInDays: z.coerce.number().int().min(1).max(365).optional(),
+          })
+          .parse(req.body);
+        const actor = resolveActorName(req, users, ssoSettings);
+        const created = statusShares.create(id, input.label, actor, input.expiresInDays);
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "status_share",
+          action: "status_share.create",
+          targetType: "status_share",
+          targetId: created.token.id,
+          targetName: created.token.label,
+          summary: `Création lien public statut « ${created.token.label} »`,
+        });
+        return reply.code(201).send(created);
+      });
+
+      secured.delete("/api/admin/connections/:id/status-shares/:tokenId", async (req, reply) => {
+        const id = idOf(req);
+        if (!repo.get(id)) throw new HttpError(404, "Connexion introuvable");
+        const { tokenId } = z.object({ tokenId: z.string().max(64) }).parse(req.params);
+        if (!statusShares.delete(id, tokenId)) throw new HttpError(404, "Lien introuvable");
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "status_share",
+          action: "status_share.delete",
+          targetType: "status_share",
+          targetId: tokenId,
+          summary: "Révocation lien public statut",
+        });
+        return reply.code(204).send();
+      });
+    }
+
     // --- Journal d'audit (Admin uniquement) ---
     if (audit) {
       const auditQuerySchema = z.object({
         category: z
-          .enum(["all", "auth", "connection", "function_app", "channel", "threshold", "rule", "maintenance", "user", "sso"])
+          .enum([
+            "all",
+            "auth",
+            "connection",
+            "function_app",
+            "channel",
+            "threshold",
+            "rule",
+            "maintenance",
+            "incident",
+            "probe",
+            "status_share",
+            "user",
+            "sso",
+          ])
           .default("all"),
         status: z.enum(["all", "ok", "error"]).default("all"),
         q: z.string().max(120).optional(),

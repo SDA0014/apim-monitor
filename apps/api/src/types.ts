@@ -89,6 +89,12 @@ export type RequestFilter = {
   status?: RequestStatusFilter;
   q?: string;
   limit?: number;
+  method?: string;
+  code?: number;
+  subscription?: string;
+  minMs?: number;
+  from?: string;
+  to?: string;
 };
 
 export type GatewayRequestLog = {
@@ -103,6 +109,10 @@ export type GatewayRequestLog = {
   gatewayTimeMs: number;
   correlationId: string;
   callerIp?: string | null;
+  subscription?: string | null;
+  product?: string | null;
+  requestSize?: number | null;
+  responseSize?: number | null;
   errorSource: string | null;
   errorReason: string | null;
   errorMessage: string | null;
@@ -232,16 +242,17 @@ export type TopologyData = {
 };
 
 export type Range = "1h" | "6h" | "24h" | "7d";
+export type RuleWindow = "5m" | "15m" | Range;
 
 export interface MetricsService {
-  overview(range: Range): Promise<ApiSummary[]>;
+  overview(range: RuleWindow): Promise<ApiSummary[]>;
   timeseries(apiId: string, range: Range): Promise<TimePoint[]>;
   timeseriesOffset?(apiId: string, range: Range, offsetDays: 1 | 7): Promise<TimePoint[]>;
-  operations(apiId: string, range: Range): Promise<OperationSummary[]>;
-  statusCodes(apiId: string, range: Range): Promise<StatusCount[]>;
-  consumers?(range: Range, apiId?: string): Promise<ConsumerSummary[]>;
-  changes(range: Range): Promise<ChangesResult>;
-  backend(apps: FunctionAppRef[], range: Range): Promise<FunctionAppBackend[]>;
+  operations(apiId: string, range: RuleWindow): Promise<OperationSummary[]>;
+  statusCodes(apiId: string, range: RuleWindow): Promise<StatusCount[]>;
+  consumers?(range: RuleWindow, apiId?: string): Promise<ConsumerSummary[]>;
+  changes(range: RuleWindow): Promise<ChangesResult>;
+  backend(apps: FunctionAppRef[], range: RuleWindow): Promise<FunctionAppBackend[]>;
   requests(range: Range, filter: RequestFilter): Promise<GatewayRequestLog[]>;
   trace(correlationId: string, apps: FunctionAppRef[]): Promise<TraceResult>;
   demoIncidents?(): IncidentDto[];

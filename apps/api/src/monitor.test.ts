@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { createSign, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHmac, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import Fastify from "fastify";
 import { ZodError } from "zod";
@@ -22,7 +24,13 @@ import {
   assertAllowedChannelUrl,
   assertAllowedWebhook,
   assertResolvedHostPublic,
+  assertValidFreshserviceDomain,
   buildChangeCard,
+  buildDiscordPayload,
+  buildEmailIncident,
+  buildFreshserviceTicketPayload,
+  buildFreshserviceWebhookPayload,
+  buildPagerDutyPayload,
   buildRuleCard,
   buildSlackPayload,
   buildTeamsCard,
@@ -30,11 +38,14 @@ import {
   DEFAULT_ALLOWED_HOSTS,
   isPrivateIp,
   sendWebhook,
+  signWebhookPayload,
   TeamsNotifier,
   type ChangeNotice,
   type NotifyEvent,
   type RuleNotice,
 } from "./notify.js";
+import { isWithinSchedule, validateAlertSchedule, type AlertSchedule } from "./schedule.js";
+import { assertSafeSmtpHost, sendSmtpEmail } from "./smtp.js";
 import { resolvePrincipal, SESSION_COOKIE } from "./auth.js";
 import { computeHealth, DEFAULT_THRESHOLDS } from "./health.js";
 import { isClient4xxCode, isErrorCode, isIgnoredCode, kqlClient4xxCondition, kqlErrorCondition, matchesCodeToken } from "./httpCodes.js";
@@ -42,7 +53,8 @@ import { extractCallerIp, isValidIpEntry, kqlAllowedIpCondition, kqlPerApiIpAllo
 import { MaintenanceRepo } from "./maintenances.js";
 import { createRateLimiter } from "./rateLimit.js";
 import { adminRoutes } from "./routes/admin.js";
-import { evaluateRule } from "./ruleEngine.js";
+import { metricsRoutes } from "./routes/metrics.js";
+import { compareThreshold, evaluateRule } from "./ruleEngine.js";
 import { WatchRuleRepo } from "./rules.js";
 import { MetricsRegistry } from "./services/registry.js";
 import { SsoSettingsRepo } from "./ssoSettings.js";
@@ -1768,5 +1780,779 @@ describe("Filtrage par IP autorisées (anti-faux positifs)", () => {
     assert.deepEqual(thresholds.get(created.id).allowedIps, []);
 
     await app.close();
+  });
+});
+
+describe("Canaux avancés (Discord, PagerDuty, E-mail SMTP, Webhook HMAC, Routage & Journaux)", () => {
+  it("migre une ancienne table channels (3 kinds) vers le nouveau schéma sans perte", () => {
+    const dir = mkdtempSync(join(tmpdir(), "apim-mig-"));
+    try {
+      const dbPath = join(dir, "apim-monitor.db");
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE channels (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+          kind TEXT NOT NULL CHECK (kind IN ('teams', 'slack', 'webhook')),
+          url_enc TEXT NOT NULL, host TEXT NOT NULL,
+          min_severity TEXT NOT NULL DEFAULT 'degraded',
+          enabled INTEGER NOT NULL DEFAULT 1, notify_changes INTEGER NOT NULL DEFAULT 0,
+          api_filter TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          last_status_at TEXT, last_status_ok INTEGER, last_status_message TEXT
+        );
+        INSERT INTO channels (id, name, kind, url_enc, host, created_at, updated_at)
+        VALUES ('ch-1', 'Legacy Teams', 'teams', 'enc-val', 'logic.azure.com', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      `);
+      legacy.close();
+
+      const migrated = openDb(dir);
+      const row = migrated.prepare("SELECT id, name, kind, notify_incidents, notify_recovery, connection_filter FROM channels WHERE id = 'ch-1'").get() as {
+        id: string;
+        name: string;
+        kind: string;
+        notify_incidents: number;
+        notify_recovery: number;
+        connection_filter: string;
+      };
+      assert.equal(row.name, "Legacy Teams");
+      assert.equal(row.notify_incidents, 1);
+      assert.equal(row.notify_recovery, 1);
+      assert.equal(row.connection_filter, "[]");
+      migrated.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("smtp.ts : bloque CRLF, localhost/IMDS, et dialogue avec un serveur SMTP (AUTH PLAIN & AUTH LOGIN)", async () => {
+    assert.throws(() => assertSafeSmtpHost("169.254.169.254"));
+    assert.throws(() => assertSafeSmtpHost("localhost"));
+    assert.throws(() => assertSafeSmtpHost("smtp.exemple.fr\r\nBcc: evil@x.com"));
+
+    async function runWithMockSmtp(authMode: "PLAIN" | "LOGIN" | "FAIL_DATA") {
+      const transcripts: string[] = [];
+      const sockets = new Set<import("node:net").Socket>();
+      const srv = createServer((sock) => {
+        sockets.add(sock);
+        sock.on("close", () => sockets.delete(sock));
+        sock.write("220 mock.smtp.local ESMTP ready\r\n");
+        let inData = false;
+        let loginStep = 0;
+        let buf = "";
+        sock.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          if (inData) {
+            if (buf.includes("\r\n.\r\n")) {
+              transcripts.push(buf);
+              inData = false;
+              buf = "";
+              sock.write(authMode === "FAIL_DATA" ? "550 Message rejected\r\n" : "250 2.0.0 OK queued\r\n");
+            }
+            return;
+          }
+          while (buf.includes("\r\n")) {
+            const idx = buf.indexOf("\r\n");
+            const line = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            transcripts.push(line);
+            if (loginStep === 1) {
+              loginStep = 2;
+              sock.write("334 UGFzc3dvcmQ6\r\n");
+            } else if (loginStep === 2) {
+              loginStep = 0;
+              sock.write("235 2.7.0 Authentication successful\r\n");
+            } else if (line.startsWith("EHLO")) {
+              sock.write(`250-mock.smtp.local\r\n250 AUTH ${authMode === "LOGIN" ? "LOGIN" : "PLAIN"}\r\n`);
+            } else if (line.startsWith("AUTH PLAIN")) {
+              sock.write("235 2.7.0 Authentication successful\r\n");
+            } else if (line === "AUTH LOGIN") {
+              loginStep = 1;
+              sock.write("334 VXNlcm5hbWU6\r\n");
+            } else if (line.startsWith("MAIL FROM:") || line.startsWith("RCPT TO:")) {
+              sock.write("250 2.1.0 OK\r\n");
+            } else if (line === "DATA") {
+              inData = true;
+              sock.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+            } else if (line === "QUIT") {
+              sock.write("221 Bye\r\n");
+              sock.end();
+            }
+          }
+        });
+      });
+
+      await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+      const port = (srv.address() as AddressInfo).port;
+      try {
+        await sendSmtpEmail(
+          {
+            host: "127.0.0.1",
+            port,
+            security: "none",
+            user: "alerts@exemple.fr",
+            pass: "super-secret",
+            from: "alerts@exemple.fr",
+            to: ["a@exemple.fr", "b@exemple.fr"],
+          },
+          { subject: "Alerte APIM éà", text: "Corps texte", html: "<p>Corps HTML</p>" },
+          { allowLocalhost: true, timeoutMs: 5000 },
+        );
+      } finally {
+        for (const sk of sockets) sk.destroy();
+        await new Promise<void>((resolve) => srv.close(() => resolve()));
+      }
+      return transcripts;
+    }
+
+    const plainLog = await runWithMockSmtp("PLAIN");
+    assert.ok(plainLog.some((l) => l.startsWith("AUTH PLAIN ")));
+    assert.ok(plainLog.includes("RCPT TO:<a@exemple.fr>"));
+    assert.ok(plainLog.includes("RCPT TO:<b@exemple.fr>"));
+    assert.ok(plainLog.some((l) => l.includes("multipart/alternative")));
+
+    const loginLog = await runWithMockSmtp("LOGIN");
+    assert.ok(loginLog.includes("AUTH LOGIN"));
+
+    await assert.rejects(() => runWithMockSmtp("FAIL_DATA"), /SMTP DATA 550/);
+  });
+
+  it("Discord, PagerDuty, E-mail, Slack enrichi & Webhook HMAC : payloads, anti-SSRF et chiffrement", async () => {
+    assert.throws(() => assertAllowedChannelUrl("https://discord.com/channels/123", "discord", DEFAULT_ALLOWED_HOSTS));
+    assert.doesNotThrow(() => assertAllowedChannelUrl("https://discord.com/api/webhooks/123/abc", "discord", DEFAULT_ALLOWED_HOSTS));
+
+    const ev: NotifyEvent = {
+      type: "opened",
+      connectionId: "conn-1",
+      connectionName: "Prod",
+      apiId: "orders-api",
+      health: "down",
+      reason: "errors",
+      startedAt: "2026-12-10T10:00:00Z",
+    };
+
+    const slackP = buildSlackPayload(ev, "https://app");
+    assert.equal(slackP.attachments[0]!.color, "#dc2626");
+
+    const discordP = buildDiscordPayload(ev, "https://app");
+    assert.equal(discordP.embeds[0]!.color, 0xdc2626);
+    assert.match(discordP.embeds[0]!.title, /orders-api est en panne/);
+
+    const pdOpen = buildPagerDutyPayload(ev, "rk-secret-123456789012", "https://app");
+    const pdResolve = buildPagerDutyPayload({ ...ev, type: "resolved", resolvedAt: "2026-12-10T10:15:00Z" }, "rk-secret-123456789012", "https://app");
+    assert.equal(pdOpen.event_action, "trigger");
+    assert.equal(pdResolve.event_action, "resolve");
+    assert.equal(pdOpen.dedup_key, pdResolve.dedup_key);
+
+    const mail = buildEmailIncident({ ...ev, connectionName: "Prod <script>alert(1)</script>" }, "https://app");
+    assert.match(mail.subject, /En panne/);
+    assert.ok(!mail.html.includes("<script>"), "échappement HTML contre XSS");
+
+    // Envoi Webhook avec en-tête d'auth, HMAC-SHA256 et en-têtes personnalisés
+    const reqs: { headers: Record<string, string>; body: string }[] = [];
+    const fetchMock = (async (_u: URL, init: RequestInit) => {
+      reqs.push({ headers: init.headers as Record<string, string>, body: String(init.body) });
+      return new Response(null, { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await sendWebhook(
+      "webhook",
+      "https://hooks.exemple.com/apim",
+      buildWebhookPayload(ev, "https://app"),
+      DEFAULT_ALLOWED_HOSTS,
+      fetchMock,
+      undefined,
+      {
+        eventHeader: "incident.opened",
+        authHeaderName: "X-Api-Key",
+        authHeaderValue: "tok-123",
+        hmacSecret: "hmac-secret-key",
+        customHeaders: { "X-Env": "prod", Host: "evil.com" },
+      },
+    );
+    assert.equal(reqs.length, 1);
+    const h = reqs[0]!.headers;
+    assert.equal(h["X-Api-Key"], "tok-123");
+    assert.equal(h["X-Env"], "prod");
+    assert.equal(h["Host"], undefined, "en-tête interdit filtré");
+    assert.equal(h["X-APIM-Monitor-Event"], "incident.opened");
+    const ts = Number(h["X-APIM-Monitor-Timestamp"]);
+    const expectedSig = signWebhookPayload(reqs[0]!.body, "hmac-secret-key", ts).signature;
+    assert.equal(h["X-APIM-Monitor-Signature"], expectedSig);
+  });
+
+  it("Routage par connexion, type d'événement, channelIds sur règle, rétablissement de règle & logs", async () => {
+    const db = openDb(":memory:");
+    const key = randomBytes(32);
+    const repo = new ConnectionRepo(db, key);
+    const cProd = repo.create({ name: "Prod", kind: "loganalytics", workspaceId: "11111111-1111-1111-1111-111111111111", auth: "host", enabled: true });
+    const cRec = repo.create({ name: "Recette", kind: "loganalytics", workspaceId: "22222222-2222-2222-2222-222222222222", auth: "host", enabled: true });
+
+    const channels = new ChannelRepo(db, key);
+    const chProdDiscord = channels.create(
+      {
+        name: "Discord Prod",
+        kind: "discord",
+        url: "https://discord.com/api/webhooks/1/a",
+        minSeverity: "degraded",
+        enabled: true,
+        notifyIncidents: true,
+        notifyRecovery: true,
+        notifyChanges: false,
+        connectionFilter: [cProd.id],
+        apiFilter: [],
+      },
+      "discord.com",
+    );
+    const chMailRec = channels.create(
+      {
+        name: "Mail Recette",
+        kind: "email",
+        minSeverity: "degraded",
+        enabled: true,
+        notifyIncidents: true,
+        notifyRecovery: false,
+        notifyChanges: false,
+        connectionFilter: [cRec.id],
+        email: { smtpHost: "smtp.exemple.fr", smtpPort: 587, smtpSecurity: "starttls", smtpUser: "u", smtpPass: "SECRET-PASS", from: "a@exemple.fr", to: ["b@exemple.fr"] },
+      },
+      "smtp.exemple.fr:587 (1 dest.)",
+    );
+    const chPd = channels.create(
+      {
+        name: "PagerDuty Prod",
+        kind: "pagerduty",
+        minSeverity: "down",
+        enabled: true,
+        notifyIncidents: true,
+        notifyRecovery: true,
+        notifyChanges: false,
+        connectionFilter: [cProd.id],
+        pagerduty: { routingKey: "1234567890abcdef1234567890abcdef" },
+      },
+      "events.pagerduty.com",
+    );
+
+    // Aucun secret dans les DTOs
+    const allDtoStr = JSON.stringify(channels.list());
+    assert.ok(!allDtoStr.includes("SECRET-PASS"));
+    assert.ok(!allDtoStr.includes("1234567890abcdef1234567890abcdef"));
+    assert.ok(!allDtoStr.includes("/webhooks/1/a"));
+
+    const httpCalls: { url: string; body: string }[] = [];
+    const mailCalls: { to: string[]; subject: string }[] = [];
+    const notifier = new TeamsNotifier(channels, {
+      publicUrl: "https://app.exemple.fr",
+      allowedHosts: DEFAULT_ALLOWED_HOSTS,
+      retryDelaysMs: [],
+      fetchImpl: (async (u: URL, init: RequestInit) => {
+        httpCalls.push({ url: String(u), body: String(init.body) });
+        if (String(u).includes("events.pagerduty.com")) return new Response("err", { status: 500 });
+        return new Response(null, { status: 204 });
+      }) as unknown as typeof fetch,
+      sendEmailImpl: async (cfg, msg) => {
+        mailCalls.push({ to: cfg.to, subject: msg.subject });
+      },
+    });
+
+    // Incident sur Prod -> Discord Prod + PagerDuty Prod (qui échoue -> log ok=false), PAS Mail Recette
+    await notifier.notify({
+      type: "opened",
+      connectionId: cProd.id,
+      connectionName: "Prod",
+      apiId: "orders-api",
+      health: "down",
+      reason: "errors",
+      startedAt: new Date().toISOString(),
+    });
+    assert.equal(httpCalls.length, 2);
+    assert.equal(mailCalls.length, 0);
+
+    // Rétablissement sur Recette -> Mail Recette a notifyRecovery=false -> 0 envoi
+    await notifier.notify({
+      type: "resolved",
+      connectionId: cRec.id,
+      connectionName: "Recette",
+      apiId: "orders-api",
+      health: "down",
+      reason: "errors",
+      startedAt: new Date(Date.now() - 60_000).toISOString(),
+      resolvedAt: new Date().toISOString(),
+    });
+    assert.equal(mailCalls.length, 0);
+
+    // Règle ciblant explicitement chMailRec -> Monitor notifie au déclenchement puis au rétablissement (si notifyRecovery)
+    const rules = new WatchRuleRepo(db);
+    let errCount = 10;
+    const svc = {
+      overview: async () => [],
+      statusCodes: async () => [{ code: 429, count: errCount }],
+      changes: async () => ({ available: false, events: [] }),
+    } as unknown as MetricsService;
+    rules.create(cProd.id, {
+      name: "Pic 429 ciblé",
+      family: "apim",
+      metric: "status_code",
+      target: "429",
+      apiId: "orders-api",
+      threshold: 5,
+      windowRange: "1h",
+      severity: "degraded",
+      notifyTeams: true,
+      channelIds: [chProdDiscord.id],
+      enabled: true,
+    });
+
+    const monitor = new Monitor({
+      repo,
+      incidents: new IncidentRepo(db),
+      registry: { get: () => svc },
+      notifier,
+      changesSeen: new ChangeSeenRepo(db),
+      functionApps: new FunctionAppRepo(db),
+      rules,
+      cfg: { confirmChecks: 2, resolveChecks: 3, sourceFailureChecks: 3, includeMock: false, changesCheckMs: 0 },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    await monitor.tick(); // triggered: Discord Prod notifié
+    assert.equal(httpCalls.filter((c) => c.url.includes("discord.com")).length, 2);
+
+    errCount = 0;
+    await monitor.tick(); // resolved: Discord Prod notifié (notifyRecovery=true)
+    const discordCalls = httpCalls.filter((c) => c.url.includes("discord.com"));
+    assert.equal(discordCalls.length, 3);
+    assert.match(discordCalls[2]!.body, /Règle rétablie/);
+
+    // Logs enregistrés (succès Discord + échec PagerDuty)
+    const allLogs = channels.listLogs();
+    assert.ok(allLogs.some((l) => l.channelId === chPd.id && !l.ok && /500/.test(l.errorMessage ?? "")));
+    assert.ok(allLogs.some((l) => l.channelId === chProdDiscord.id && l.ok && l.eventType === "rule.resolved"));
+
+    // Vérification des routes API admin/metrics & non-fuite des secrets/e-mails
+    const users = new UserRepo(db);
+    const adminUser = users.create({ email: "admin@exemple.fr", displayName: "Admin", role: "admin" });
+    const cookie = `${SESSION_COOKIE}=${encodeURIComponent(users.createSession(adminUser.id).token)}`;
+    const app = Fastify();
+    await app.register(metricsRoutes, {
+      registry: new MetricsRegistry(repo),
+      repo,
+      incidents: new IncidentRepo(db),
+      functionApps: new FunctionAppRepo(db),
+      thresholds: new ThresholdRepo(db),
+      rules,
+      maintenances: new MaintenanceRepo(db),
+      channels,
+      users,
+    });
+    await app.register(adminRoutes, {
+      repo,
+      registry: new MetricsRegistry(repo),
+      channels,
+      teams: notifier,
+      functionApps: new FunctionAppRepo(db),
+      thresholds: new ThresholdRepo(db),
+      rules,
+      maintenances: new MaintenanceRepo(db),
+      users,
+    });
+
+    const pubProd = await app.inject({ method: "GET", url: `/api/c/${cProd.id}/channels`, headers: { cookie } });
+    assert.equal(pubProd.statusCode, 200);
+    const pubList = pubProd.json() as { id: string }[];
+    assert.deepEqual(pubList.map((x) => x.id).sort(), [chPd.id, chProdDiscord.id].sort());
+    assert.ok(!pubProd.body.includes("b@exemple.fr"));
+
+    const logsRes = await app.inject({ method: "GET", url: "/api/admin/channels/logs?status=error", headers: { cookie } });
+    assert.equal(logsRes.statusCode, 200);
+    const errLogs = logsRes.json() as { channelId: string; ok: boolean }[];
+    assert.equal(errLogs.length, 1);
+    assert.equal(errLogs[0]!.channelId, chPd.id);
+
+    await app.close();
+  });
+});
+
+describe("Règles avancées, Plages horaires, Critères santé & Freshservice", () => {
+  it("schedule.ts : gère 24/7, heures ouvrées Europe/Paris, passage de minuit et bypassOnDown", () => {
+    const biz: AlertSchedule = validateAlertSchedule({
+      enabled: true,
+      timezone: "Europe/Paris",
+      days: [1, 2, 3, 4, 5],
+      startTime: "08:00",
+      endTime: "20:00",
+      bypassOnDown: true,
+    });
+    // Mercredi 2026-12-09 14:30 CET (UTC+1 = 13:30Z) -> dedans
+    assert.equal(isWithinSchedule(biz, new Date("2026-12-09T13:30:00Z"), "degraded"), true);
+    // Mercredi 2026-12-09 21:30 CET (20:30Z) -> dehors (degraded bloqué, down passe grâce à bypassOnDown)
+    assert.equal(isWithinSchedule(biz, new Date("2026-12-09T20:30:00Z"), "degraded"), false);
+    assert.equal(isWithinSchedule(biz, new Date("2026-12-09T20:30:00Z"), "down"), true);
+    // Samedi 2026-12-12 12:00 CET -> dehors
+    assert.equal(isWithinSchedule({ ...biz, bypassOnDown: false }, new Date("2026-12-12T11:00:00Z"), "down"), false);
+
+    // Plage nocturne traversant minuit (22:00 -> 06:00, lundi uniquement -> déborde mardi 03:00)
+    const night: AlertSchedule = {
+      enabled: true,
+      timezone: "UTC",
+      days: [1],
+      startTime: "22:00",
+      endTime: "06:00",
+      bypassOnDown: false,
+    };
+    assert.equal(isWithinSchedule(night, new Date("2026-12-07T23:00:00Z"), "degraded"), true); // lundi 23:00
+    assert.equal(isWithinSchedule(night, new Date("2026-12-08T03:00:00Z"), "degraded"), true); // mardi 03:00
+    assert.equal(isWithinSchedule(night, new Date("2026-12-08T10:00:00Z"), "degraded"), false);
+
+    assert.throws(() => validateAlertSchedule({ ...biz, timezone: "Invalid/Zone" }));
+  });
+
+  it("computeHealth : permet d'activer/désactiver chaque critère de santé individuellement", () => {
+    // Silence total (0 req, baseline 100)
+    assert.equal(computeHealth({ requests: 0, errors: 0, p95Ms: 0, baselineRequests: 100 }, DEFAULT_THRESHOLDS).health, "down");
+    assert.equal(
+      computeHealth({ requests: 0, errors: 0, p95Ms: 0, baselineRequests: 100 }, { ...DEFAULT_THRESHOLDS, enableSilence: false }).health,
+      "unknown",
+    );
+
+    // Chute de trafic
+    assert.equal(computeHealth({ requests: 10, errors: 0, p95Ms: 50, baselineRequests: 200 }, DEFAULT_THRESHOLDS).health, "degraded");
+    assert.equal(
+      computeHealth({ requests: 10, errors: 0, p95Ms: 50, baselineRequests: 200 }, { ...DEFAULT_THRESHOLDS, enableTrafficDrop: false }).health,
+      "ok",
+    );
+
+    // Latence + Erreurs + Route isolée
+    assert.equal(
+      computeHealth({ requests: 100, errors: 50, p95Ms: 2000 }, { ...DEFAULT_THRESHOLDS, enableErrors: false, enableLatency: false }).health,
+      "ok",
+    );
+    assert.equal(
+      computeHealth(
+        { requests: 100, errors: 0, p95Ms: 100, operations: [{ operation: "GET /x", requests: 10, errors: 5 }] },
+        { ...DEFAULT_THRESHOLDS, enableOperationErrors: false },
+      ).health,
+      "ok",
+    );
+  });
+
+  it("ruleEngine : opérateurs (<, <=, >, >=), seuils en %, métriques API/consommateurs et fenêtres 5m/15m", async () => {
+    assert.equal(compareThreshold(99.1, "lt", 99.5), true);
+    assert.equal(compareThreshold(99.5, "lt", 99.5), false);
+    assert.equal(compareThreshold(99.5, "lte", 99.5), true);
+    assert.equal(compareThreshold(5, "gt", 5), false);
+
+    const seenRanges: string[] = [];
+    const svc = {
+      overview: async (r: string) => {
+        seenRanges.push(r);
+        return [
+          { apiId: "orders-api", health: "degraded", healthReason: "errors", requests: 200, errors4xx: 6, errors: 10, errorRate: 0.05, availability: 0.95, p50Ms: 80, p95Ms: 920, p99Ms: 1850, backendP95Ms: 800, gatewayP95Ms: 120, trafficDelta: null, sparkline: [] },
+        ];
+      },
+      statusCodes: async (_id: string, r: string) => {
+        seenRanges.push(r);
+        return [{ code: 200, count: 190 }, { code: 429, count: 6 }, { code: 500, count: 4 }];
+      },
+      operations: async () => [{ operation: "POST /orders", requests: 100, errors4xx: 0, errors: 8, errorRate: 0.08, p95Ms: 900 }],
+      consumers: async () => [
+        { subscription: "partner-erp", product: "B2B", requests: 100, share: 0.5, errors: 7, errors4xx: 6, errors429: 6, errorsAuth: 1, errorRate: 0.07, p95Ms: 500, distinctIps: 1, topIp: "10.0.0.1" },
+        { subscription: "web-portal", product: "Web", requests: 100, share: 0.5, errors: 3, errors4xx: 0, errors429: 0, errorsAuth: 2, errorRate: 0.03, p95Ms: 300, distinctIps: 5, topIp: "10.0.0.2" },
+      ],
+      changes: async () => ({ available: true, events: [] }),
+      backend: async () => [],
+    } as unknown as MetricsService;
+
+    const baseRule = {
+      id: "r1", connectionId: "c1", name: "Test", family: "apim" as const,
+      target: null, apiId: "orders-api", operator: "gte" as const, threshold: 1,
+      windowRange: "5m" as const, severity: "degraded" as const, notifyTeams: true,
+      channelIds: [], confirmChecks: 1, cooldownMinutes: 0, lastTriggeredAt: null,
+      schedule: null, runbookUrl: null, customMessage: null, enabled: true,
+      createdAt: "", updatedAt: "", lastEval: null,
+    };
+
+    // status_code_rate 429 = 6/200 = 3%
+    const rRate = await evaluateRule({ ...baseRule, metric: "status_code_rate", target: "429", operator: "gt", threshold: 2 }, svc, []);
+    assert.equal(rRate.triggered, true);
+    assert.equal(rRate.value, 3);
+    assert.ok(seenRanges.includes("5m"));
+
+    // operation_error_rate = 8%
+    const rOpRate = await evaluateRule({ ...baseRule, metric: "operation_error_rate", operator: "gte", threshold: 5 }, svc, []);
+    assert.equal(rOpRate.triggered, true);
+    assert.equal(rOpRate.value, 8);
+
+    // api_availability = 95% < 99.5%
+    const rAvail = await evaluateRule({ ...baseRule, metric: "api_availability", operator: "lt", threshold: 99.5, windowRange: "15m" }, svc, []);
+    assert.equal(rAvail.triggered, true);
+    assert.equal(rAvail.value, 95);
+
+    // api_latency_p99 = 1850
+    const rP99 = await evaluateRule({ ...baseRule, metric: "api_latency_p99", threshold: 1500 }, svc, []);
+    assert.equal(rP99.triggered, true);
+    assert.equal(rP99.value, 1850);
+
+    // api_requests < 500 -> 200 < 500
+    const rReqs = await evaluateRule({ ...baseRule, metric: "api_requests", operator: "lt", threshold: 500 }, svc, []);
+    assert.equal(rReqs.triggered, true);
+    assert.equal(rReqs.value, 200);
+
+    // consumer_throttling filtré sur partner-erp
+    const rCons = await evaluateRule({ ...baseRule, metric: "consumer_throttling", target: "partner", threshold: 5 }, svc, []);
+    assert.equal(rCons.triggered, true);
+    assert.equal(rCons.value, 6);
+
+    // consumer_auth_errors sur tous -> 1 + 2 = 3
+    const rAuth = await evaluateRule({ ...baseRule, metric: "consumer_auth_errors", threshold: 3 }, svc, []);
+    assert.equal(rAuth.triggered, true);
+    assert.equal(rAuth.value, 3);
+  });
+
+  it("Monitor : évalue les règles 5m/15m à chaque tick, gère confirmChecks, cooldownMinutes et injecte runbookUrl", async () => {
+    const db = openDb(":memory:");
+    const key = randomBytes(32);
+    const repo = new ConnectionRepo(db, key);
+    const conn = repo.create({ name: "Prod", kind: "loganalytics", workspaceId: "11111111-1111-1111-1111-111111111111", auth: "host", enabled: true });
+
+    const thresholds = new ThresholdRepo(db);
+    thresholds.setForApi(conn.id, "orders-api", {
+      ...DEFAULT_THRESHOLDS,
+      confirmChecks: 1,
+      resolveChecks: 1,
+      runbookUrl: "https://wiki.exemple.fr/runbooks/orders",
+      customMessage: "Appeler astreinte SQL",
+    });
+
+    const rules = new WatchRuleRepo(db);
+    const fastRule = rules.create(conn.id, {
+      name: "Dispo < 99%",
+      family: "apim",
+      metric: "api_availability",
+      apiId: "orders-api",
+      operator: "lt",
+      threshold: 99,
+      windowRange: "5m",
+      severity: "down",
+      notifyTeams: true,
+      confirmChecks: 2,
+      cooldownMinutes: 60,
+      runbookUrl: "https://wiki.exemple.fr/runbooks/dispo",
+      customMessage: "Vérifier gateway",
+      enabled: true,
+    });
+    const slowRule = rules.create(conn.id, {
+      name: "Règle 1h lente",
+      family: "apim",
+      metric: "api_error_rate",
+      apiId: "orders-api",
+      operator: "gte",
+      threshold: 1,
+      windowRange: "1h",
+      severity: "degraded",
+      notifyTeams: true,
+      enabled: true,
+    });
+
+    let avail = 0.95;
+    let health: Health = "down";
+    const svc = {
+      overview: async () => [{ apiId: "orders-api", health, healthReason: health === "down" ? "errors" : null, requests: 100, errors4xx: 0, errors: 5, errorRate: 0.05, availability: avail, p50Ms: 50, p95Ms: 100, p99Ms: 200, backendP95Ms: 80, gatewayP95Ms: 20, trafficDelta: null, sparkline: [] }],
+      changes: async () => ({ available: false, events: [] }),
+    } as unknown as MetricsService;
+
+    const incEvents: NotifyEvent[] = [];
+    const ruleEvents: RuleNotice[] = [];
+    const monitor = new Monitor({
+      repo,
+      incidents: new IncidentRepo(db),
+      registry: { get: () => svc },
+      notifier: {
+        notify: async (e) => void incEvents.push(e),
+        notifyChange: async () => {},
+        notifyRule: async (n) => void ruleEvents.push(n),
+      },
+      changesSeen: new ChangeSeenRepo(db),
+      functionApps: new FunctionAppRepo(db),
+      thresholds,
+      rules,
+      cfg: { confirmChecks: 2, resolveChecks: 3, sourceFailureChecks: 3, includeMock: false, changesCheckMs: 300_000 },
+      log: { info: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    // Tick 1: incident confirmChecks=1 (override API) -> ouvert tout de suite avec runbookUrl !
+    // slowRule évaluée au tick 1 (lastChangesCheck=0), fastRule streak=1 (< confirmChecks=2 -> pas encore notifiée)
+    await monitor.tick();
+    assert.equal(incEvents.length, 1);
+    assert.equal(incEvents[0]!.runbookUrl, "https://wiki.exemple.fr/runbooks/orders");
+    assert.equal(incEvents[0]!.customMessage, "Appeler astreinte SQL");
+    assert.equal(ruleEvents.filter((r) => r.rule.id === fastRule.id).length, 0);
+    assert.equal(ruleEvents.filter((r) => r.rule.id === slowRule.id).length, 1);
+
+    // Tick 2 (dans la fenêtre 5 min -> slowRule ignorée, fastRule streak=2 -> déclenchée !)
+    await monitor.tick();
+    assert.equal(ruleEvents.filter((r) => r.rule.id === fastRule.id && r.event === "triggered").length, 1);
+
+    // Tick 3: rétablissement -> fastRule envoie event="resolved", puis re-déclenchement bloqué par cooldownMinutes=60
+    avail = 1.0;
+    health = "ok";
+    await monitor.tick();
+    assert.equal(ruleEvents.filter((r) => r.rule.id === fastRule.id && r.event === "resolved").length, 1);
+    assert.equal(incEvents.at(-1)!.type, "resolved");
+
+    avail = 0.9;
+    await monitor.tick();
+    await monitor.tick();
+    assert.equal(ruleEvents.filter((r) => r.rule.id === fastRule.id && r.event === "triggered").length, 1, "cooldown bloque le re-déclenchement immédiat");
+  });
+
+  it("Freshservice : validation domaine, création de ticket API v2, auto-résolution, mode Webhook & Schedule canal", async () => {
+    assert.equal(assertValidFreshserviceDomain("https://acme.freshservice.com/"), "acme.freshservice.com");
+    assert.throws(() => assertValidFreshserviceDomain("http://acme.freshservice.com"));
+    assert.throws(() => assertValidFreshserviceDomain("evil.com"));
+
+    const db = openDb(":memory:");
+    const key = randomBytes(32);
+    const channels = new ChannelRepo(db, key);
+    const chFs = channels.create(
+      {
+        name: "Freshservice IT",
+        kind: "freshservice",
+        minSeverity: "degraded",
+        enabled: true,
+        notifyIncidents: true,
+        notifyRecovery: true,
+        notifyChanges: false,
+        freshservice: {
+          mode: "tickets_v2",
+          domain: "acme.freshservice.com",
+          apiKey: "fs-secret-api-key-1234",
+          requesterEmail: "apim@acme.fr",
+          groupId: 42,
+          autoResolve: true,
+          tags: ["prod", "apim"],
+        },
+      },
+      "acme.freshservice.com",
+    );
+    const notToday = ((new Date().getUTCDay() || 7) % 7) + 1;
+    const chFsHook = channels.create(
+      {
+        name: "Freshservice Workflow",
+        kind: "freshservice",
+        url: "https://acme.freshservice.com/api/v2/webhooks/1",
+        minSeverity: "degraded",
+        enabled: true,
+        notifyIncidents: true,
+        notifyRecovery: true,
+        notifyChanges: false,
+        schedule: { enabled: true, timezone: "UTC", days: [notToday], startTime: "08:00", endTime: "09:00", bypassOnDown: false },
+        freshservice: { mode: "webhook", domain: "acme.freshservice.com" },
+      },
+      "acme.freshservice.com",
+    );
+
+    assert.ok(!JSON.stringify(channels.list()).includes("fs-secret-api-key-1234"));
+
+    const calls: { url: string; method: string; auth?: string; body: Record<string, unknown> }[] = [];
+    const notifier = new TeamsNotifier(channels, {
+      publicUrl: "https://app.exemple.fr",
+      allowedHosts: DEFAULT_ALLOWED_HOSTS,
+      retryDelaysMs: [],
+      fetchImpl: (async (u: URL, init: RequestInit) => {
+        const hdrs = init.headers as Record<string, string>;
+        calls.push({ url: String(u), method: init.method ?? "POST", auth: hdrs.Authorization, body: JSON.parse(String(init.body)) });
+        if (String(u).endsWith("/api/v2/tickets")) {
+          return new Response(JSON.stringify({ ticket: { id: 9876 } }), { status: 201 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+
+    const ev: NotifyEvent = {
+      type: "opened",
+      connectionId: "c1",
+      connectionName: "Prod",
+      apiId: "orders-api",
+      health: "down",
+      reason: "errors",
+      startedAt: "2026-12-10T10:00:00Z",
+      runbookUrl: "https://wiki.exemple.fr/orders",
+      customMessage: "Vérifier base SQL",
+    };
+
+    // Vérifie les builders
+    const tPayload = buildFreshserviceTicketPayload(ev, chFs.freshserviceConfig!, "https://app");
+    assert.equal(tPayload.priority, 4);
+    assert.equal(tPayload.group_id, 42);
+    assert.match(tPayload.description, /wiki\.exemple\.fr\/orders/);
+    const wPayload = buildFreshserviceWebhookPayload(ev, "https://app");
+    assert.equal(wPayload.priority_num, 4);
+    assert.equal(wPayload.runbook_url, "https://wiki.exemple.fr/orders");
+
+    // 1. Ouverture -> crée le ticket 9876 et mémorise la ref (chFsHook bloqué hors plage horaire)
+    await notifier.notify(ev);
+    const createCall = calls.find((c) => c.url === "https://acme.freshservice.com/api/v2/tickets");
+    assert.ok(createCall);
+    assert.equal(createCall.auth, `Basic ${Buffer.from("fs-secret-api-key-1234:X").toString("base64")}`);
+    assert.equal(channels.getExternalRef(chFs.id, "incident:c1:orders-api"), "9876");
+    assert.ok(!calls.some((c) => c.url.includes("/webhooks/1")), `chFsHook (${chFsHook.id}) doit être silencieux à l'ouverture hors plage`);
+
+    // 2. Rétablissement -> ajoute une note privée + passe status=4 (Résolu) + nettoie la ref
+    await notifier.notify({ ...ev, type: "resolved", resolvedAt: "2026-12-10T10:20:00Z" });
+    assert.ok(calls.some((c) => c.url === "https://acme.freshservice.com/api/v2/tickets/9876/notes"));
+    const resolvePut = calls.find((c) => c.url === "https://acme.freshservice.com/api/v2/tickets/9876" && c.method === "PUT");
+    assert.equal(resolvePut?.body.status, 4);
+    assert.equal(channels.getExternalRef(chFs.id, "incident:c1:orders-api"), null);
+  });
+
+  it("migre une ancienne table watch_rules (sans 5m/operator) et connection_thresholds vers le nouveau schéma", () => {
+    const dir = mkdtempSync(join(tmpdir(), "apim-mig-rules-"));
+    try {
+      const dbPath = join(dir, "apim-monitor.db");
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        CREATE TABLE connections (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'loganalytics',
+          workspace_id TEXT, auth TEXT NOT NULL DEFAULT 'host', tenant_id TEXT, client_id TEXT, client_secret_enc TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1, builtin INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          last_test_at TEXT, last_test_ok INTEGER, last_test_message TEXT
+        );
+        INSERT INTO connections (id, name, created_at, updated_at) VALUES ('c1', 'Prod', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        CREATE TABLE watch_rules (
+          id TEXT PRIMARY KEY, connection_id TEXT NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, family TEXT NOT NULL, metric TEXT NOT NULL, target TEXT, api_id TEXT,
+          threshold REAL NOT NULL, window_range TEXT NOT NULL DEFAULT '1h' CHECK (window_range IN ('1h', '6h', '24h', '7d')),
+          severity TEXT NOT NULL DEFAULT 'degraded', notify_teams INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_eval_at TEXT, last_triggered INTEGER, last_value REAL, last_summary TEXT
+        );
+        INSERT INTO watch_rules (id, connection_id, name, family, metric, threshold, created_at, updated_at)
+        VALUES ('r1', 'c1', 'Legacy Rule', 'apim', 'status_code', 10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      `);
+      legacy.close();
+
+      const migrated = openDb(dir);
+      const repo = new WatchRuleRepo(migrated);
+      const oldRule = repo.get("r1");
+      assert.equal(oldRule?.name, "Legacy Rule");
+      assert.equal(oldRule?.operator, "gte");
+      assert.equal(oldRule?.confirmChecks, 1);
+
+      const fast = repo.create("c1", {
+        name: "Nouvelle 5m",
+        family: "apim",
+        metric: "api_availability",
+        operator: "lt",
+        threshold: 99,
+        windowRange: "5m",
+        severity: "down",
+        notifyTeams: true,
+        enabled: true,
+      });
+      assert.equal(fast.windowRange, "5m");
+      assert.equal(fast.operator, "lt");
+      migrated.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,11 +1,23 @@
+import { createHmac } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import type { ChannelDto, ChannelKind, ChannelRepo, MinSeverity } from "./channels.js";
+import type {
+  ChannelDeliveryTarget,
+  ChannelDto,
+  ChannelKind,
+  ChannelRepo,
+  FreshserviceChannelConfig,
+  MinSeverity,
+} from "./channels.js";
 import { HttpError } from "./errors.js";
 import type { IncidentHealth } from "./incidents.js";
 import { CONNECTION_SCOPE } from "./incidents.js";
 import { agoLabel, CHANGE_ICON, CHANGE_LABEL, formatDuration, reasonLabel } from "./labels.js";
 import type { RuleEvalResult, WatchRuleDto } from "./rules.js";
+import { isWithinSchedule } from "./schedule.js";
+import { sendSmtpEmail, type EmailMessage } from "./smtp.js";
+import { changeVars, customizeTeamsCard, incidentVars, ruleVars } from "./teamsCard.js";
+import { fsEscalationLevel, fsIncidentTicket, fsIncidentWebhook, fsRuleTicket, fsRuleWebhook } from "./freshserviceCustom.js";
 import type { ChangeEvent } from "./types.js";
 
 export type NotifyEvent = {
@@ -18,6 +30,8 @@ export type NotifyEvent = {
   startedAt: string;
   resolvedAt?: string;
   recentChanges?: ChangeEvent[];
+  runbookUrl?: string | null;
+  customMessage?: string | null;
 };
 
 export type ChangeNotice = { connectionId: string; connectionName: string; change: ChangeEvent };
@@ -27,6 +41,7 @@ export type RuleNotice = {
   connectionName: string;
   rule: WatchRuleDto;
   result: RuleEvalResult;
+  event?: "triggered" | "resolved";
 };
 
 export interface Notifier {
@@ -41,10 +56,26 @@ export function describeChange(c: ChangeEvent, now = Date.now()): string {
   return `${CHANGE_LABEL[c.kind] ?? c.kind} · ${where} · ${agoLabel(c.time, now)}${failed}`;
 }
 
-// --- Anti-SSRF -----------------------------------------------------------------------------
+// --- Anti-SSRF & Validation Freshservice ---------------------------------------------------
 
 export const DEFAULT_ALLOWED_HOSTS = ["webhook.office.com", "logic.azure.com", "api.powerplatform.com", "powerplatform.com"];
 const SLACK_ALLOWED_HOSTS = ["hooks.slack.com", "hooks.gov-slack.com"];
+const DISCORD_ALLOWED_HOSTS = ["discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com"];
+export const PAGERDUTY_EVENTS_URL = "https://events.pagerduty.com/v2/enqueue";
+export const FRESHSERVICE_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.freshservice\.com$/i;
+
+const FORBIDDEN_HEADERS = new Set(["host", "content-length", "content-type", "transfer-encoding", "connection"]);
+
+export function assertValidFreshserviceDomain(raw: string): string {
+  let clean = raw.trim().toLowerCase();
+  if (clean.startsWith("https://")) clean = clean.slice(8);
+  else if (clean.startsWith("http://")) throw new HttpError(400, "Le domaine Freshservice doit utiliser HTTPS");
+  clean = clean.replace(/\/+$/, "");
+  if (!clean || clean.includes("/") || !FRESHSERVICE_DOMAIN_RE.test(clean)) {
+    throw new HttpError(400, "Domaine Freshservice invalide (attendu : entreprise.freshservice.com)");
+  }
+  return clean;
+}
 
 function isPrivateIpv4Octets(a: number, b: number): boolean {
   if (a === 0 || a === 10 || a === 127) return true;
@@ -68,7 +99,6 @@ export function isPrivateIp(rawIp: string): boolean {
   }
   if (v === 6) {
     if (h === "::1" || h === "::") return true;
-    // IPv4-mapped IPv6 sous forme hex (::ffff:7f00:1) ou décimale (::ffff:127.0.0.1)
     if (h.startsWith("::ffff:")) {
       const tail = h.slice(7);
       if (isIP(tail) === 4) {
@@ -86,7 +116,6 @@ export function isPrivateIp(rawIp: string): boolean {
       return true;
     }
     const firstWord = Number.parseInt(h.split(":")[0] || "0", 16);
-    // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast)
     if ((firstWord & 0xfe00) === 0xfc00) return true;
     if ((firstWord & 0xffc0) === 0xfe80) return true;
     if ((firstWord & 0xff00) === 0xff00) return true;
@@ -140,6 +169,14 @@ export function assertAllowedWebhook(raw: string, allowedHosts: string[]): URL {
 export function assertAllowedChannelUrl(raw: string, kind: ChannelKind, allowedHosts: string[]): URL {
   if (kind === "teams") return assertAllowedWebhook(raw, allowedHosts);
   if (kind === "slack") return assertAllowedWebhook(raw, SLACK_ALLOWED_HOSTS);
+  if (kind === "discord") {
+    const url = assertAllowedWebhook(raw, DISCORD_ALLOWED_HOSTS);
+    if (!url.pathname.startsWith("/api/webhooks/")) {
+      throw new HttpError(400, "URL Discord attendue : https://discord.com/api/webhooks/...");
+    }
+    return url;
+  }
+  if (kind === "pagerduty") return new URL(PAGERDUTY_EVENTS_URL);
 
   let url: URL;
   try {
@@ -155,12 +192,38 @@ export function assertAllowedChannelUrl(raw: string, kind: ChannelKind, allowedH
   return url;
 }
 
+// --- Signature HMAC & helpers ---------------------------------------------------------------
+
+export function signWebhookPayload(rawBody: string, secret: string, timestampSec = Math.floor(Date.now() / 1000)): {
+  timestamp: string;
+  signature: string;
+} {
+  const ts = String(timestampSec);
+  const mac = createHmac("sha256", secret).update(`${ts}.${rawBody}`, "utf8").digest("hex");
+  return { timestamp: ts, signature: `sha256=${mac}` };
+}
+
+const incidentUrl = (ev: NotifyEvent, publicUrl: string) =>
+  ev.apiId === CONNECTION_SCOPE
+    ? `${publicUrl}/admin`
+    : `${publicUrl}/apis/${encodeURIComponent(ev.apiId)}?c=${encodeURIComponent(ev.connectionId)}`;
+
+const frTime = (iso: string) => new Date(iso).toLocaleString("fr-FR", { timeZone: "Europe/Paris" });
+
+function escapeHtml(s: string): string {
+  return s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 // --- Cartes Teams ---------------------------------------------------------------------------
 
 export function buildTeamsCard(ev: NotifyEvent, publicUrl: string) {
   const isScope = ev.apiId === CONNECTION_SCOPE;
   const what = isScope ? `connexion « ${ev.connectionName} »` : ev.apiId;
-  const fr = (iso: string) => new Date(iso).toLocaleString("fr-FR", { timeZone: "Europe/Paris" });
 
   let title: string;
   let color: "Attention" | "Warning" | "Good" | "Accent";
@@ -184,19 +247,25 @@ export function buildTeamsCard(ev: NotifyEvent, publicUrl: string) {
   const facts = [
     { title: "Connexion", value: ev.connectionName },
     { title: "Cause", value: reasonLabel(ev.reason) },
-    { title: "Début", value: fr(ev.startedAt) },
+    { title: "Début", value: frTime(ev.startedAt) },
   ];
   if (ev.type === "escalated") facts.push({ title: "Évolution", value: "dégradée → en panne" });
   if (ev.type === "resolved" && ev.resolvedAt) {
     facts.push({ title: "Durée", value: formatDuration(Date.parse(ev.resolvedAt) - Date.parse(ev.startedAt)) });
   }
+  if (ev.customMessage && ev.type !== "resolved") {
+    facts.push({ title: "Consigne", value: ev.customMessage });
+  }
   if (ev.recentChanges?.length && ev.type !== "resolved") {
     facts.push({ title: "Changements récents (1 h)", value: ev.recentChanges.slice(0, 3).map((c) => describeChange(c)).join("\n") });
   }
 
-  const link = isScope
-    ? `${publicUrl}/admin`
-    : `${publicUrl}/apis/${encodeURIComponent(ev.apiId)}?c=${encodeURIComponent(ev.connectionId)}`;
+  const actions: { type: string; title: string; url: string }[] = [
+    { type: "Action.OpenUrl", title: "Ouvrir dans APIM Monitor", url: incidentUrl(ev, publicUrl) },
+  ];
+  if (ev.runbookUrl) {
+    actions.push({ type: "Action.OpenUrl", title: "Ouvrir le Runbook", url: ev.runbookUrl });
+  }
 
   return {
     type: "message",
@@ -214,7 +283,7 @@ export function buildTeamsCard(ev: NotifyEvent, publicUrl: string) {
             ...(ev.type === "test" ? [{ type: "TextBlock", text: "Si tu lis ceci, ce canal est bien configuré.", wrap: true }] : []),
             { type: "FactSet", facts },
           ],
-          actions: [{ type: "Action.OpenUrl", title: "Ouvrir dans APIM Monitor", url: link }],
+          actions,
         },
       },
     ],
@@ -224,12 +293,11 @@ export function buildTeamsCard(ev: NotifyEvent, publicUrl: string) {
 export function buildChangeCard(n: ChangeNotice, publicUrl: string) {
   const c = n.change;
   const failed = c.status === "failed";
-  const fr = (iso: string) => new Date(iso).toLocaleString("fr-FR", { timeZone: "Europe/Paris" });
   const facts = [
     { title: "Connexion", value: n.connectionName },
     { title: c.resourceType === "apim" ? "APIM" : "Function App", value: c.slot ? `${c.resource} (slot ${c.slot})` : c.resource },
     ...(c.apiId ? [{ title: "API", value: c.apiId }] : []),
-    { title: "Quand", value: fr(c.time) },
+    { title: "Quand", value: frTime(c.time) },
     ...(c.actor ? [{ title: "Par", value: c.actor }] : []),
   ];
   return {
@@ -263,15 +331,28 @@ export function buildChangeCard(n: ChangeNotice, publicUrl: string) {
 
 export function buildRuleCard(n: RuleNotice, publicUrl: string) {
   const { rule, result } = n;
-  const color = rule.severity === "down" ? "Attention" : rule.severity === "degraded" ? "Warning" : "Accent";
-  const icon = rule.severity === "down" ? "🔴" : rule.severity === "degraded" ? "🟠" : "ℹ️";
+  const resolved = n.event === "resolved";
+  const color = resolved
+    ? "Good"
+    : rule.severity === "down"
+      ? "Attention"
+      : rule.severity === "degraded"
+        ? "Warning"
+        : "Accent";
+  const icon = resolved ? "✅" : rule.severity === "down" ? "🔴" : rule.severity === "degraded" ? "🟠" : "ℹ️";
+  const title = resolved ? `${icon} Règle rétablie : ${rule.name}` : `${icon} Règle déclenchée : ${rule.name}`;
   const facts = [
     { title: "Connexion", value: n.connectionName },
     { title: "Règle", value: rule.name },
     ...(rule.apiId ? [{ title: "API", value: rule.apiId }] : []),
     { title: "Mesure", value: result.summary },
-    ...(result.details.length ? [{ title: "Détails", value: result.details.slice(0, 3).join("\n") }] : []),
+    ...(rule.customMessage && !resolved ? [{ title: "Consigne", value: rule.customMessage }] : []),
+    ...(result.details.length && !resolved ? [{ title: "Détails", value: result.details.slice(0, 3).join("\n") }] : []),
   ];
+  const actions: { type: string; title: string; url: string }[] = [
+    { type: "Action.OpenUrl", title: "Ouvrir les règles", url: `${publicUrl}/admin?tab=rules` },
+  ];
+  if (rule.runbookUrl) actions.push({ type: "Action.OpenUrl", title: "Ouvrir le Runbook", url: rule.runbookUrl });
   return {
     type: "message",
     attachments: [
@@ -284,21 +365,21 @@ export function buildRuleCard(n: RuleNotice, publicUrl: string) {
           version: "1.4",
           msteams: { width: "Full" },
           body: [
-            { type: "TextBlock", text: `${icon} Règle déclenchée : ${rule.name}`, weight: "Bolder", size: "Medium", wrap: true, color },
+            { type: "TextBlock", text: title, weight: "Bolder", size: "Medium", wrap: true, color },
             { type: "FactSet", facts },
           ],
-          actions: [{ type: "Action.OpenUrl", title: "Ouvrir les règles", url: `${publicUrl}/admin?tab=rules` }],
+          actions,
         },
       },
     ],
   };
 }
 
-// --- Payloads Slack & Webhook générique -----------------------------------------------------
+// --- Payloads Slack (texte + attachments colorés) -------------------------------------------
 
 export function buildSlackPayload(ev: NotifyEvent, publicUrl: string) {
   const isScope = ev.apiId === CONNECTION_SCOPE;
-  const link = isScope ? `${publicUrl}/admin` : `${publicUrl}/apis/${encodeURIComponent(ev.apiId)}?c=${encodeURIComponent(ev.connectionId)}`;
+  const link = incidentUrl(ev, publicUrl);
   const prefix =
     ev.type === "resolved"
       ? "✅ Rétablie"
@@ -307,10 +388,544 @@ export function buildSlackPayload(ev: NotifyEvent, publicUrl: string) {
         : ev.health === "down"
           ? "🔴 En panne"
           : "🟠 Dégradée";
+  const color = ev.type === "resolved" ? "#10b981" : ev.type === "test" ? "#0284c7" : ev.health === "down" ? "#dc2626" : "#f59e0b";
+  const fields: { title: string; value: string; short?: boolean }[] = [
+    { title: "Connexion", value: ev.connectionName, short: true },
+    { title: "Cause", value: reasonLabel(ev.reason), short: true },
+    { title: "Début", value: frTime(ev.startedAt), short: true },
+  ];
+  if (ev.type === "resolved" && ev.resolvedAt) {
+    fields.push({ title: "Durée", value: formatDuration(Date.parse(ev.resolvedAt) - Date.parse(ev.startedAt)), short: true });
+  }
+  if (ev.customMessage && ev.type !== "resolved") {
+    fields.push({ title: "Consigne", value: ev.customMessage, short: false });
+  }
+  if (ev.runbookUrl) {
+    fields.push({ title: "Runbook", value: `<${ev.runbookUrl}|Consulter la procédure>`, short: false });
+  }
+  if (ev.recentChanges?.length && ev.type !== "resolved") {
+    fields.push({ title: "Changements récents (1 h)", value: ev.recentChanges.slice(0, 3).map((c) => describeChange(c)).join("\n"), short: false });
+  }
   return {
     text: `${prefix} · ${isScope ? ev.connectionName : ev.apiId} (${reasonLabel(ev.reason)}) — <${link}|Ouvrir>`,
+    attachments: [{ color, fields, footer: "APIM Monitor", ts: Math.floor(Date.now() / 1000) }],
   };
 }
+
+export function buildSlackChangePayload(n: ChangeNotice, publicUrl: string) {
+  const c = n.change;
+  const color = c.status === "failed" ? "#dc2626" : "#0284c7";
+  return {
+    text: `${CHANGE_ICON[c.kind] ?? "🔧"} ${CHANGE_LABEL[c.kind] ?? c.kind} · ${c.resource}${c.apiId ? ` (${c.apiId})` : ""} [${c.status}] — <${publicUrl}/changes|Voir>`,
+    attachments: [
+      {
+        color,
+        fields: [
+          { title: "Connexion", value: n.connectionName, short: true },
+          { title: "Ressource", value: c.slot ? `${c.resource} (slot ${c.slot})` : c.resource, short: true },
+          ...(c.apiId ? [{ title: "API", value: c.apiId, short: true }] : []),
+        ],
+        footer: "APIM Monitor",
+        ts: Math.floor(Date.now() / 1000),
+      },
+    ],
+  };
+}
+
+export function buildSlackRulePayload(n: RuleNotice, publicUrl: string) {
+  const resolved = n.event === "resolved";
+  const color = resolved ? "#10b981" : n.rule.severity === "down" ? "#dc2626" : n.rule.severity === "degraded" ? "#f59e0b" : "#0284c7";
+  const prefix = resolved ? "✅ Règle rétablie" : "⚡ Règle déclenchée";
+  return {
+    text: `${prefix} *${n.rule.name}* (${n.connectionName}) : ${n.result.summary} — <${publicUrl}/admin?tab=rules|Voir>`,
+    attachments: [
+      {
+        color,
+        fields: [
+          { title: "Connexion", value: n.connectionName, short: true },
+          ...(n.rule.apiId ? [{ title: "API", value: n.rule.apiId, short: true }] : []),
+          ...(n.rule.customMessage && !resolved ? [{ title: "Consigne", value: n.rule.customMessage, short: false }] : []),
+          ...(n.rule.runbookUrl ? [{ title: "Runbook", value: `<${n.rule.runbookUrl}|Consulter la procédure>`, short: false }] : []),
+          ...(n.result.details.length && !resolved ? [{ title: "Détails", value: n.result.details.slice(0, 3).join("\n"), short: false }] : []),
+        ],
+        footer: "APIM Monitor",
+        ts: Math.floor(Date.now() / 1000),
+      },
+    ],
+  };
+}
+
+// --- Payloads Discord (Embeds) --------------------------------------------------------------
+
+export function buildDiscordPayload(ev: NotifyEvent, publicUrl: string) {
+  const isScope = ev.apiId === CONNECTION_SCOPE;
+  const title =
+    ev.type === "resolved"
+      ? isScope
+        ? `✅ Connexion « ${ev.connectionName} » rétablie`
+        : `✅ ${ev.apiId} est rétablie`
+      : ev.type === "test"
+        ? "🔔 Test de notification APIM Monitor"
+        : isScope
+          ? `⚠️ Supervision aveugle : ${ev.connectionName} injoignable`
+          : ev.health === "down"
+            ? ev.type === "escalated"
+              ? `🔴 ${ev.apiId} passe en panne`
+              : `🔴 ${ev.apiId} est en panne`
+            : `🟠 ${ev.apiId} est dégradée`;
+  const color = ev.type === "resolved" ? 0x10b981 : ev.type === "test" ? 0x0284c7 : ev.health === "down" ? 0xdc2626 : 0xf59e0b;
+  const fields = [
+    { name: "Connexion", value: ev.connectionName, inline: true },
+    { name: "Cause", value: reasonLabel(ev.reason), inline: true },
+    { name: "Début", value: frTime(ev.startedAt), inline: true },
+  ];
+  if (ev.type === "resolved" && ev.resolvedAt) {
+    fields.push({ name: "Durée", value: formatDuration(Date.parse(ev.resolvedAt) - Date.parse(ev.startedAt)), inline: true });
+  }
+  if (ev.customMessage && ev.type !== "resolved") {
+    fields.push({ name: "Consigne", value: ev.customMessage, inline: false });
+  }
+  if (ev.runbookUrl) {
+    fields.push({ name: "Runbook", value: `[Ouvrir la procédure](${ev.runbookUrl})`, inline: false });
+  }
+  if (ev.recentChanges?.length && ev.type !== "resolved") {
+    fields.push({ name: "Changements récents (1 h)", value: ev.recentChanges.slice(0, 3).map((c) => describeChange(c)).join("\n"), inline: false });
+  }
+  return {
+    embeds: [
+      {
+        title,
+        description: ev.type === "test" ? "Si tu lis ceci, ce canal Discord est bien configuré." : undefined,
+        url: incidentUrl(ev, publicUrl),
+        color,
+        fields,
+        timestamp: new Date().toISOString(),
+        footer: { text: "APIM Monitor" },
+      },
+    ],
+  };
+}
+
+export function buildDiscordChangePayload(n: ChangeNotice, publicUrl: string) {
+  const c = n.change;
+  const failed = c.status === "failed";
+  const fields = [
+    { name: "Connexion", value: n.connectionName, inline: true },
+    { name: c.resourceType === "apim" ? "APIM" : "Function App", value: c.slot ? `${c.resource} (slot ${c.slot})` : c.resource, inline: true },
+    ...(c.apiId ? [{ name: "API", value: c.apiId, inline: true }] : []),
+  ];
+  return {
+    embeds: [
+      {
+        title: `${CHANGE_ICON[c.kind] ?? "🔧"} ${failed ? "Échec : " : ""}${CHANGE_LABEL[c.kind] ?? c.kind}`,
+        url: `${publicUrl}/changes?c=${encodeURIComponent(n.connectionId)}`,
+        color: failed ? 0xdc2626 : 0x0284c7,
+        fields,
+        timestamp: c.time,
+        footer: { text: "APIM Monitor" },
+      },
+    ],
+  };
+}
+
+export function buildDiscordRulePayload(n: RuleNotice, publicUrl: string) {
+  const resolved = n.event === "resolved";
+  const color = resolved ? 0x10b981 : n.rule.severity === "down" ? 0xdc2626 : n.rule.severity === "degraded" ? 0xf59e0b : 0x0284c7;
+  const icon = resolved ? "✅" : n.rule.severity === "down" ? "🔴" : n.rule.severity === "degraded" ? "🟠" : "ℹ️";
+  const fields = [
+    { name: "Connexion", value: n.connectionName, inline: true },
+    ...(n.rule.apiId ? [{ name: "API", value: n.rule.apiId, inline: true }] : []),
+    { name: "Mesure", value: n.result.summary, inline: false },
+    ...(n.rule.customMessage && !resolved ? [{ name: "Consigne", value: n.rule.customMessage, inline: false }] : []),
+    ...(n.rule.runbookUrl ? [{ name: "Runbook", value: `[Ouvrir la procédure](${n.rule.runbookUrl})`, inline: false }] : []),
+    ...(n.result.details.length && !resolved ? [{ name: "Détails", value: n.result.details.slice(0, 3).join("\n"), inline: false }] : []),
+  ];
+  return {
+    embeds: [
+      {
+        title: `${icon} ${resolved ? "Règle rétablie" : "Règle déclenchée"} : ${n.rule.name}`,
+        url: `${publicUrl}/admin?tab=rules`,
+        color,
+        fields,
+        timestamp: new Date().toISOString(),
+        footer: { text: "APIM Monitor" },
+      },
+    ],
+  };
+}
+
+// --- Payloads PagerDuty (Events API v2) -----------------------------------------------------
+
+export function buildPagerDutyPayload(ev: NotifyEvent, routingKey: string, publicUrl: string) {
+  const isScope = ev.apiId === CONNECTION_SCOPE;
+  const dedupKey = ev.type === "test" ? "apim-monitor-test" : `apim-monitor:${ev.connectionId}:${ev.apiId}`;
+  const eventAction = ev.type === "resolved" ? "resolve" : "trigger";
+  const summary =
+    ev.type === "test"
+      ? "Test de notification APIM Monitor"
+      : ev.type === "resolved"
+        ? `[Rétablie] ${isScope ? ev.connectionName : ev.apiId} (${ev.connectionName})`
+        : `[${ev.health === "down" ? "En panne" : "Dégradée"}] ${isScope ? ev.connectionName : ev.apiId} — ${reasonLabel(ev.reason)}`;
+
+  const links: { href: string; text: string }[] = [
+    { href: incidentUrl(ev, publicUrl), text: "Ouvrir dans APIM Monitor" },
+  ];
+  if (ev.runbookUrl) links.push({ href: ev.runbookUrl, text: "Runbook" });
+
+  return {
+    routing_key: routingKey,
+    event_action: eventAction,
+    dedup_key: dedupKey,
+    payload: {
+      summary: summary.slice(0, 1024),
+      source: ev.connectionName,
+      severity: ev.type === "test" ? "info" : ev.health === "down" ? "critical" : "warning",
+      timestamp: ev.resolvedAt ?? ev.startedAt,
+      component: isScope ? "apim-connection" : ev.apiId,
+      group: ev.connectionName,
+      class: ev.reason ?? "health",
+      custom_details: {
+        connectionId: ev.connectionId,
+        apiId: isScope ? null : ev.apiId,
+        reason: reasonLabel(ev.reason),
+        startedAt: ev.startedAt,
+        resolvedAt: ev.resolvedAt ?? null,
+        customMessage: ev.customMessage ?? null,
+        runbookUrl: ev.runbookUrl ?? null,
+        recentChanges: (ev.recentChanges ?? []).slice(0, 3).map((c) => describeChange(c)),
+      },
+    },
+    links,
+  };
+}
+
+export function buildPagerDutyRulePayload(n: RuleNotice, routingKey: string, publicUrl: string) {
+  const resolved = n.event === "resolved";
+  const links: { href: string; text: string }[] = [
+    { href: `${publicUrl}/admin?tab=rules`, text: "Ouvrir les règles dans APIM Monitor" },
+  ];
+  if (n.rule.runbookUrl) links.push({ href: n.rule.runbookUrl, text: "Runbook" });
+
+  return {
+    routing_key: routingKey,
+    event_action: resolved ? "resolve" : "trigger",
+    dedup_key: `apim-monitor:rule:${n.connectionId}:${n.rule.id}`,
+    payload: {
+      summary: `${resolved ? "[Rétablie]" : "[Règle]"} ${n.rule.name} (${n.connectionName}) : ${n.result.summary}`.slice(0, 1024),
+      source: n.connectionName,
+      severity: n.rule.severity === "down" ? "critical" : n.rule.severity === "degraded" ? "warning" : "info",
+      timestamp: new Date().toISOString(),
+      component: n.rule.apiId ?? "apim-connection",
+      group: n.connectionName,
+      class: n.rule.metric,
+      custom_details: {
+        ruleId: n.rule.id,
+        value: n.result.value,
+        summary: n.result.summary,
+        customMessage: n.rule.customMessage ?? null,
+        runbookUrl: n.rule.runbookUrl ?? null,
+        details: n.result.details.slice(0, 5),
+      },
+    },
+    links,
+  };
+}
+
+// --- Payloads Freshservice (Tickets API v2 & Webhook Workflow Automator) --------------------
+
+export function buildFreshserviceTicketPayload(
+  ev: NotifyEvent,
+  cfg: FreshserviceChannelConfig,
+  publicUrl: string,
+) {
+  const isScope = ev.apiId === CONNECTION_SCOPE;
+  const what = isScope ? ev.connectionName : ev.apiId;
+  const link = incidentUrl(ev, publicUrl);
+  const isTest = ev.type === "test";
+  const isDown = ev.health === "down";
+
+  const subject = isTest
+    ? "[APIM Monitor] Test d'intégration Freshservice"
+    : `[APIM Monitor] [${isDown ? "PANNE" : "DÉGRADÉ"}] ${what} — ${reasonLabel(ev.reason)}`;
+
+  const descParts = [
+    `<p><strong>${escapeHtml(subject)}</strong></p>`,
+    `<ul>`,
+    `<li><strong>Connexion :</strong> ${escapeHtml(ev.connectionName)}</li>`,
+    `<li><strong>API / Cible :</strong> ${escapeHtml(what)}</li>`,
+    `<li><strong>Cause :</strong> ${escapeHtml(reasonLabel(ev.reason))}</li>`,
+    `<li><strong>Début :</strong> ${escapeHtml(frTime(ev.startedAt))}</li>`,
+    ...(ev.customMessage ? [`<li><strong>Consigne :</strong> ${escapeHtml(ev.customMessage)}</li>`] : []),
+    ...(ev.runbookUrl ? [`<li><strong>Runbook :</strong> <a href="${escapeHtml(ev.runbookUrl)}">${escapeHtml(ev.runbookUrl)}</a></li>`] : []),
+    `<li><strong>Lien APIM Monitor :</strong> <a href="${escapeHtml(link)}">${escapeHtml(link)}</a></li>`,
+    `</ul>`,
+  ];
+  if (ev.recentChanges?.length) {
+    descParts.push(`<p><strong>Changements récents (1 h) :</strong></p><ul>${ev.recentChanges.slice(0, 3).map((c) => `<li>${escapeHtml(describeChange(c))}</li>`).join("")}</ul>`);
+  }
+
+  return {
+    email: cfg.requesterEmail ?? "apim-monitor@localhost",
+    subject: subject.slice(0, 250),
+    description: descParts.join(""),
+    status: 2, // Open
+    priority: isTest ? 1 : isDown ? 4 : 3, // 4 Urgent, 3 High, 1 Low
+    urgency: isTest ? 1 : isDown ? 3 : 2,
+    impact: isTest ? 1 : isDown ? 3 : 2,
+    source: 2, // Portal / API
+    ...(cfg.groupId ? { group_id: cfg.groupId } : {}),
+    tags: Array.from(new Set(["apim-monitor", ...cfg.tags, ...(isScope ? [] : [ev.apiId])])).slice(0, 10),
+  };
+}
+
+export function buildFreshserviceRuleTicketPayload(
+  n: RuleNotice,
+  cfg: FreshserviceChannelConfig,
+  publicUrl: string,
+) {
+  const link = `${publicUrl}/admin?tab=rules`;
+  const isDown = n.rule.severity === "down";
+  const isInfo = n.rule.severity === "info";
+  const subject = `[APIM Monitor] [Règle] ${n.rule.name} (${n.connectionName})`;
+  const descParts = [
+    `<p><strong>${escapeHtml(n.rule.name)}</strong></p>`,
+    `<ul>`,
+    `<li><strong>Connexion :</strong> ${escapeHtml(n.connectionName)}</li>`,
+    ...(n.rule.apiId ? [`<li><strong>API :</strong> ${escapeHtml(n.rule.apiId)}</li>`] : []),
+    `<li><strong>Mesure :</strong> ${escapeHtml(n.result.summary)}</li>`,
+    ...(n.rule.customMessage ? [`<li><strong>Consigne :</strong> ${escapeHtml(n.rule.customMessage)}</li>`] : []),
+    ...(n.rule.runbookUrl ? [`<li><strong>Runbook :</strong> <a href="${escapeHtml(n.rule.runbookUrl)}">${escapeHtml(n.rule.runbookUrl)}</a></li>`] : []),
+    `<li><strong>Lien APIM Monitor :</strong> <a href="${escapeHtml(link)}">${escapeHtml(link)}</a></li>`,
+    `</ul>`,
+  ];
+  if (n.result.details.length) {
+    descParts.push(`<pre>${escapeHtml(n.result.details.slice(0, 5).join("\n"))}</pre>`);
+  }
+
+  return {
+    email: cfg.requesterEmail ?? "apim-monitor@localhost",
+    subject: subject.slice(0, 250),
+    description: descParts.join(""),
+    status: 2,
+    priority: isDown ? 4 : isInfo ? 2 : 3,
+    urgency: isDown ? 3 : isInfo ? 1 : 2,
+    impact: isDown ? 3 : isInfo ? 1 : 2,
+    source: 2,
+    ...(cfg.groupId ? { group_id: cfg.groupId } : {}),
+    tags: Array.from(new Set(["apim-monitor", "rule", ...cfg.tags, ...(n.rule.apiId ? [n.rule.apiId] : [])])).slice(0, 10),
+  };
+}
+
+/** Payload JSON plat facile à mapper dans le Workflow Automator Freshservice (Trigger Webhook). */
+export function buildFreshserviceWebhookPayload(ev: NotifyEvent, publicUrl: string) {
+  const isScope = ev.apiId === CONNECTION_SCOPE;
+  const link = incidentUrl(ev, publicUrl);
+  return {
+    source: "apim-monitor",
+    event_kind: "incident",
+    event_type: ev.type,
+    dedup_key: `apim-monitor:${ev.connectionId}:${ev.apiId}`,
+    subject:
+      ev.type === "resolved"
+        ? `[APIM Monitor] Rétablie : ${isScope ? ev.connectionName : ev.apiId}`
+        : `[APIM Monitor] ${ev.health === "down" ? "PANNE" : "DÉGRADÉ"} : ${isScope ? ev.connectionName : ev.apiId}`,
+    connection_id: ev.connectionId,
+    connection_name: ev.connectionName,
+    api_id: isScope ? null : ev.apiId,
+    health: ev.health,
+    priority_num: ev.health === "down" ? 4 : 3,
+    reason: reasonLabel(ev.reason),
+    started_at: ev.startedAt,
+    resolved_at: ev.resolvedAt ?? null,
+    custom_message: ev.customMessage ?? null,
+    runbook_url: ev.runbookUrl ?? null,
+    url: link,
+  };
+}
+
+export function buildFreshserviceRuleWebhookPayload(n: RuleNotice, publicUrl: string) {
+  const event = n.event ?? "triggered";
+  return {
+    source: "apim-monitor",
+    event_kind: "rule",
+    event_type: event,
+    dedup_key: `apim-monitor:rule:${n.connectionId}:${n.rule.id}`,
+    subject: `[APIM Monitor] ${event === "resolved" ? "Règle rétablie" : "Règle déclenchée"} : ${n.rule.name}`,
+    connection_id: n.connectionId,
+    connection_name: n.connectionName,
+    api_id: n.rule.apiId,
+    rule_id: n.rule.id,
+    rule_name: n.rule.name,
+    severity: n.rule.severity,
+    priority_num: n.rule.severity === "down" ? 4 : n.rule.severity === "degraded" ? 3 : 2,
+    value: n.result.value,
+    summary: n.result.summary,
+    custom_message: n.rule.customMessage ?? null,
+    runbook_url: n.rule.runbookUrl ?? null,
+    url: `${publicUrl}/admin?tab=rules`,
+  };
+}
+
+// --- Payloads E-mail (HTML + Texte) ---------------------------------------------------------
+
+function renderEmailHtml(opts: {
+  badgeText: string;
+  badgeColor: string;
+  title: string;
+  subtitle?: string;
+  facts: [string, string][];
+  details?: string[];
+  linkUrl: string;
+  linkLabel: string;
+  runbookUrl?: string | null;
+}): string {
+  const rows = opts.facts
+    .map(
+      ([k, v]) =>
+        `<tr><td style="padding:6px 12px 6px 0;color:#64748b;font-size:13px;white-space:nowrap;vertical-align:top;">${escapeHtml(k)}</td><td style="padding:6px 0;color:#0f172a;font-size:13px;font-weight:600;">${escapeHtml(v)}</td></tr>`,
+    )
+    .join("");
+  const detailBlock = opts.details?.length
+    ? `<div style="margin-top:14px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-family:monospace;font-size:12px;color:#334155;">${opts.details.map((d) => `<div>• ${escapeHtml(d)}</div>`).join("")}</div>`
+    : "";
+  const runbookBtn = opts.runbookUrl
+    ? ` <a href="${escapeHtml(opts.runbookUrl)}" style="display:inline-block;padding:10px 16px;margin-left:8px;background:#ffffff;color:#0f172a;border:1px solid #cbd5e1;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600;">Ouvrir le Runbook</a>`
+    : "";
+  return `<!DOCTYPE html><html lang="fr"><body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <div style="max-width:580px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+    <div style="padding:18px 22px;background:${opts.badgeColor};color:#ffffff;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;">APIM Monitor · ${escapeHtml(opts.badgeText)}</div>
+      <div style="margin-top:4px;font-size:18px;font-weight:700;">${escapeHtml(opts.title)}</div>
+      ${opts.subtitle ? `<div style="margin-top:4px;font-size:13px;opacity:0.92;">${escapeHtml(opts.subtitle)}</div>` : ""}
+    </div>
+    <div style="padding:20px 22px;">
+      <table style="width:100%;border-collapse:collapse;">${rows}</table>
+      ${detailBlock}
+      <div style="margin-top:20px;">
+        <a href="${escapeHtml(opts.linkUrl)}" style="display:inline-block;padding:10px 16px;background:#0284c7;color:#ffffff;text-decoration:none;border-radius:8px;font-size:13px;font-weight:600;">${escapeHtml(opts.linkLabel)}</a>${runbookBtn}
+      </div>
+    </div>
+  </div>
+</body></html>`;
+}
+
+export function buildEmailIncident(ev: NotifyEvent, publicUrl: string): EmailMessage {
+  const isScope = ev.apiId === CONNECTION_SCOPE;
+  const what = isScope ? ev.connectionName : ev.apiId;
+  const link = incidentUrl(ev, publicUrl);
+  const isResolved = ev.type === "resolved";
+  const isTest = ev.type === "test";
+
+  const statusText = isTest ? "Test" : isResolved ? "Rétablie" : ev.health === "down" ? "En panne" : "Dégradée";
+  const color = isTest ? "#0284c7" : isResolved ? "#059669" : ev.health === "down" ? "#dc2626" : "#d97706";
+  const subject = isTest
+    ? "[APIM Monitor] Test de notification e-mail"
+    : `[APIM Monitor] ${statusText} · ${what} (${ev.connectionName})`;
+  const title = isTest
+    ? "Test de configuration SMTP réussi"
+    : isResolved
+      ? `${what} est rétablie`
+      : ev.type === "escalated"
+        ? `${what} passe en panne`
+        : `${what} : ${statusText.toLowerCase()}`;
+
+  const facts: [string, string][] = [
+    ["Connexion", ev.connectionName],
+    ["Cible", isScope ? "Source de données" : ev.apiId],
+    ["Cause", reasonLabel(ev.reason)],
+    ["Début", frTime(ev.startedAt)],
+  ];
+  if (isResolved && ev.resolvedAt) {
+    facts.push(["Durée", formatDuration(Date.parse(ev.resolvedAt) - Date.parse(ev.startedAt))]);
+  }
+  if (ev.customMessage && !isResolved) {
+    facts.push(["Consigne", ev.customMessage]);
+  }
+  const details = ev.type !== "resolved" && ev.recentChanges?.length ? ev.recentChanges.slice(0, 3).map((c) => describeChange(c)) : undefined;
+
+  const text = [
+    title,
+    ...facts.map(([k, v]) => `${k} : ${v}`),
+    ...(ev.runbookUrl ? [`Runbook : ${ev.runbookUrl}`] : []),
+    ...(details ? ["Changements récents (1 h) :", ...details.map((d) => `- ${d}`)] : []),
+    `Lien : ${link}`,
+  ].join("\n");
+
+  const html = renderEmailHtml({
+    badgeText: statusText,
+    badgeColor: color,
+    title,
+    facts,
+    details,
+    linkUrl: link,
+    linkLabel: "Ouvrir dans APIM Monitor",
+    runbookUrl: ev.runbookUrl,
+  });
+  return { subject, text, html };
+}
+
+export function buildEmailChange(n: ChangeNotice, publicUrl: string): EmailMessage {
+  const c = n.change;
+  const failed = c.status === "failed";
+  const label = `${failed ? "Échec : " : ""}${CHANGE_LABEL[c.kind] ?? c.kind}`;
+  const link = `${publicUrl}/changes?c=${encodeURIComponent(n.connectionId)}`;
+  const facts: [string, string][] = [
+    ["Connexion", n.connectionName],
+    [c.resourceType === "apim" ? "APIM" : "Function App", c.slot ? `${c.resource} (slot ${c.slot})` : c.resource],
+    ...(c.apiId ? [["API", c.apiId] as [string, string]] : []),
+    ["Quand", frTime(c.time)],
+    ...(c.actor ? [["Par", c.actor] as [string, string]] : []),
+  ];
+  return {
+    subject: `[APIM Monitor] Changement · ${label} (${c.resource})`,
+    text: [`${label} (${n.connectionName})`, ...facts.map(([k, v]) => `${k} : ${v}`), `Lien : ${link}`].join("\n"),
+    html: renderEmailHtml({
+      badgeText: "Changement Azure",
+      badgeColor: failed ? "#dc2626" : "#0284c7",
+      title: label,
+      facts,
+      linkUrl: link,
+      linkLabel: "Voir les changements",
+    }),
+  };
+}
+
+export function buildEmailRule(n: RuleNotice, publicUrl: string): EmailMessage {
+  const resolved = n.event === "resolved";
+  const link = `${publicUrl}/admin?tab=rules`;
+  const badgeText = resolved ? "Règle rétablie" : `Règle (${n.rule.severity})`;
+  const color = resolved ? "#059669" : n.rule.severity === "down" ? "#dc2626" : n.rule.severity === "degraded" ? "#d97706" : "#0284c7";
+  const title = `${resolved ? "Règle rétablie" : "Règle déclenchée"} : ${n.rule.name}`;
+  const facts: [string, string][] = [
+    ["Connexion", n.connectionName],
+    ...(n.rule.apiId ? [["API", n.rule.apiId] as [string, string]] : []),
+    ["Mesure", n.result.summary],
+    ...(n.rule.customMessage && !resolved ? [["Consigne", n.rule.customMessage] as [string, string]] : []),
+  ];
+  const details = !resolved ? n.result.details.slice(0, 5) : undefined;
+  return {
+    subject: `[APIM Monitor] ${title} (${n.connectionName})`,
+    text: [
+      title,
+      ...facts.map(([k, v]) => `${k} : ${v}`),
+      ...(n.rule.runbookUrl ? [`Runbook : ${n.rule.runbookUrl}`] : []),
+      ...(details ?? []),
+      `Lien : ${link}`,
+    ].join("\n"),
+    html: renderEmailHtml({
+      badgeText,
+      badgeColor: color,
+      title,
+      facts,
+      details,
+      linkUrl: link,
+      linkLabel: "Ouvrir les règles",
+      runbookUrl: n.rule.runbookUrl,
+    }),
+  };
+}
+
+// --- Payloads Webhook générique -------------------------------------------------------------
 
 export function buildWebhookPayload(ev: NotifyEvent, publicUrl: string) {
   const isScope = ev.apiId === CONNECTION_SCOPE;
@@ -325,15 +940,10 @@ export function buildWebhookPayload(ev: NotifyEvent, publicUrl: string) {
     reason: ev.reason,
     startedAt: ev.startedAt,
     resolvedAt: ev.resolvedAt ?? null,
+    customMessage: ev.customMessage ?? null,
+    runbookUrl: ev.runbookUrl ?? null,
     recentChanges: ev.recentChanges ?? [],
-    url: isScope ? `${publicUrl}/admin` : `${publicUrl}/apis/${encodeURIComponent(ev.apiId)}?c=${encodeURIComponent(ev.connectionId)}`,
-  };
-}
-
-function buildSlackChangePayload(n: ChangeNotice, publicUrl: string) {
-  const c = n.change;
-  return {
-    text: `${CHANGE_ICON[c.kind] ?? "🔧"} ${CHANGE_LABEL[c.kind] ?? c.kind} · ${c.resource}${c.apiId ? ` (${c.apiId})` : ""} [${c.status}] — <${publicUrl}/changes|Voir>`,
+    url: incidentUrl(ev, publicUrl),
   };
 }
 
@@ -341,19 +951,33 @@ function buildWebhookChangePayload(n: ChangeNotice, publicUrl: string) {
   return { source: "apim-monitor", kind: "change", connectionId: n.connectionId, connectionName: n.connectionName, change: n.change, url: `${publicUrl}/changes` };
 }
 
-function buildSlackRulePayload(n: RuleNotice, publicUrl: string) {
+function buildWebhookRulePayload(n: RuleNotice, publicUrl: string) {
   return {
-    text: `⚡ Règle *${n.rule.name}* déclenchée (${n.connectionName}) : ${n.result.summary} — <${publicUrl}/admin?tab=rules|Voir>`,
+    source: "apim-monitor",
+    kind: "rule",
+    event: n.event ?? "triggered",
+    connectionId: n.connectionId,
+    connectionName: n.connectionName,
+    rule: n.rule,
+    result: n.result,
+    customMessage: n.rule.customMessage ?? null,
+    runbookUrl: n.rule.runbookUrl ?? null,
+    url: `${publicUrl}/admin?tab=rules`,
   };
 }
 
-function buildWebhookRulePayload(n: RuleNotice, publicUrl: string) {
-  return { source: "apim-monitor", kind: "rule", connectionId: n.connectionId, connectionName: n.connectionName, rule: n.rule, result: n.result, url: `${publicUrl}/admin?tab=rules` };
-}
-
-// --- Envoi ---------------------------------------------------------------------------------
+// --- Envoi HTTP & Webhook -------------------------------------------------------------------
 
 type FetchLike = typeof fetch;
+
+export type SendWebhookOptions = {
+  eventHeader?: string;
+  authHeaderName?: string | null;
+  authHeaderValue?: string | null;
+  hmacSecret?: string | null;
+  customHeaders?: Record<string, string>;
+  method?: "POST" | "PUT";
+};
 
 export async function sendTeams(url: string, body: unknown, allowedHosts: string[], fetchImpl: FetchLike = fetch) {
   return sendWebhook("teams", url, body, allowedHosts, fetchImpl);
@@ -366,23 +990,55 @@ export async function sendWebhook(
   allowedHosts: string[],
   fetchImpl: FetchLike = fetch,
   lookupImpl?: (host: string, options: { all: true }) => Promise<{ address: string }[]>,
+  opts: SendWebhookOptions = {},
 ) {
-  const target = assertAllowedChannelUrl(url, kind, allowedHosts);
-  if (kind === "webhook" && (lookupImpl || fetchImpl === fetch)) {
+  const effectiveKind = kind === "freshservice" ? "webhook" : kind;
+  const target = assertAllowedChannelUrl(url, effectiveKind, allowedHosts);
+  if (effectiveKind === "webhook" && (lookupImpl || fetchImpl === fetch)) {
     await assertResolvedHostPublic(target.hostname, lookupImpl);
   }
+  const rawBody = JSON.stringify(body);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+
+  if (effectiveKind === "webhook") {
+    if (opts.customHeaders) {
+      for (const [k, v] of Object.entries(opts.customHeaders)) {
+        if (!FORBIDDEN_HEADERS.has(k.toLowerCase())) {
+          headers[k] = v;
+        }
+      }
+    }
+    if (opts.authHeaderValue) {
+      const name = opts.authHeaderName?.trim() || "Authorization";
+      if (!FORBIDDEN_HEADERS.has(name.toLowerCase())) {
+        headers[name] = opts.authHeaderValue;
+      }
+    }
+    if (opts.eventHeader) {
+      headers["X-APIM-Monitor-Event"] = opts.eventHeader;
+    }
+    if (opts.hmacSecret) {
+      const sig = signWebhookPayload(rawBody, opts.hmacSecret);
+      headers["X-APIM-Monitor-Timestamp"] = sig.timestamp;
+      headers["X-APIM-Monitor-Signature"] = sig.signature;
+    }
+  }
+
   const res = await fetchImpl(target, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
+    method: opts.method ?? "POST",
+    headers,
+    body: rawBody,
     redirect: "manual",
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`Webhook a répondu ${res.status}`);
+  return res;
 }
 
 const severityRank: Record<MinSeverity, number> = { degraded: 0, down: 1 };
 const matches = (min: MinSeverity, health: IncidentHealth) => severityRank[health] >= severityRank[min];
+const matchesConnection = (ch: ChannelDto, connectionId: string) =>
+  !ch.connectionFilter.length || ch.connectionFilter.includes(connectionId);
 const matchesApiFilter = (ch: ChannelDto, apiId: string | null) =>
   !ch.apiFilter.length || !apiId || apiId === CONNECTION_SCOPE || ch.apiFilter.includes(apiId);
 
@@ -390,6 +1046,7 @@ export type TeamsNotifierOptions = {
   publicUrl: string;
   allowedHosts: string[];
   fetchImpl?: FetchLike;
+  sendEmailImpl?: typeof sendSmtpEmail;
   retryDelaysMs?: number[];
 };
 
@@ -401,57 +1058,54 @@ export class TeamsNotifier implements Notifier {
   ) {}
 
   async notify(ev: NotifyEvent): Promise<void> {
-    const targets = this.channels
-      .listEnabled()
-      .filter(({ channel }) => matches(channel.minSeverity, ev.health) && matchesApiFilter(channel, ev.apiId));
+    const now = new Date();
+    const targets = this.channels.listEnabled().filter(({ channel }) => {
+      if (!channel.notifyIncidents) return false;
+      if (ev.type === "resolved" && !channel.notifyRecovery) return false;
+      if (!matches(channel.minSeverity, ev.health)) return false;
+      if (!matchesConnection(channel, ev.connectionId)) return false;
+      if (!matchesApiFilter(channel, ev.apiId)) return false;
+      if (ev.type !== "resolved" && !isWithinSchedule(channel.schedule, now, ev.health)) return false;
+      return true;
+    });
 
     await Promise.all(
-      targets.map(async ({ channel, url }) => {
-        const body =
-          channel.kind === "slack"
-            ? buildSlackPayload(ev, this.opts.publicUrl)
-            : channel.kind === "webhook"
-              ? buildWebhookPayload(ev, this.opts.publicUrl)
-              : buildTeamsCard(ev, this.opts.publicUrl);
-        try {
-          await this.sendWithRetry(channel.kind, url, body);
-          this.channels.recordStatus(channel.id, true, "Envoyé");
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          this.log.warn({ channelId: channel.id, err: msg }, "Notification en échec");
-          this.channels.recordStatus(channel.id, false, msg);
-        }
-      }),
+      targets.map((target) =>
+        this.deliverIncident(target, ev, true, `Incident ${ev.type} · ${ev.apiId === CONNECTION_SCOPE ? ev.connectionName : ev.apiId}`),
+      ),
     );
   }
 
   async notifyChange(n: ChangeNotice): Promise<void> {
+    const now = new Date();
     const targets = this.channels
       .listEnabled()
-      .filter(({ channel }) => channel.notifyChanges && matchesApiFilter(channel, n.change.apiId));
+      .filter(
+        ({ channel }) =>
+          channel.kind !== "pagerduty" &&
+          channel.kind !== "freshservice" &&
+          channel.notifyChanges &&
+          matchesConnection(channel, n.connectionId) &&
+          matchesApiFilter(channel, n.change.apiId) &&
+          isWithinSchedule(channel.schedule, now, "info"),
+      );
 
     await Promise.all(
-      targets.map(async ({ channel, url }) => {
-        const body =
-          channel.kind === "slack"
-            ? buildSlackChangePayload(n, this.opts.publicUrl)
-            : channel.kind === "webhook"
-              ? buildWebhookChangePayload(n, this.opts.publicUrl)
-              : buildChangeCard(n, this.opts.publicUrl);
-        try {
-          await this.sendWithRetry(channel.kind, url, body);
-          this.channels.recordStatus(channel.id, true, "Envoyé");
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          this.log.warn({ channelId: channel.id, err: msg }, "Notification de changement en échec");
-          this.channels.recordStatus(channel.id, false, msg);
-        }
-      }),
+      targets.map((target) =>
+        this.deliverChange(target, n, `${CHANGE_LABEL[n.change.kind] ?? n.change.kind} · ${n.change.resource}`),
+      ),
     );
   }
 
   async notifyRule(n: RuleNotice): Promise<void> {
+    const now = new Date();
+    const event = n.event ?? "triggered";
+    const explicit = n.rule.channelIds?.length ? new Set(n.rule.channelIds) : null;
     const targets = this.channels.listEnabled().filter(({ channel }) => {
+      if (event === "resolved" && !channel.notifyRecovery) return false;
+      if (event !== "resolved" && !isWithinSchedule(channel.schedule, now, n.rule.severity)) return false;
+      if (explicit) return explicit.has(channel.id);
+      if (!matchesConnection(channel, n.connectionId)) return false;
       if (!matchesApiFilter(channel, n.rule.apiId)) return false;
       if (n.rule.severity === "info") return channel.notifyChanges;
       return matches(channel.minSeverity, n.rule.severity);
@@ -459,49 +1113,426 @@ export class TeamsNotifier implements Notifier {
     if (!targets.length) return;
 
     await Promise.all(
-      targets.map(async ({ channel, url }) => {
-        const body =
-          channel.kind === "slack"
-            ? buildSlackRulePayload(n, this.opts.publicUrl)
-            : channel.kind === "webhook"
-              ? buildWebhookRulePayload(n, this.opts.publicUrl)
-              : buildRuleCard(n, this.opts.publicUrl);
-        try {
-          await this.sendWithRetry(channel.kind, url, body);
-          this.channels.recordStatus(channel.id, true, "Envoyé");
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          this.log.warn({ channelId: channel.id, err: msg }, "Notification de règle en échec");
-          this.channels.recordStatus(channel.id, false, msg);
-        }
-      }),
+      targets.map((target) =>
+        this.deliverRule(target, n, `${event === "resolved" ? "Règle rétablie" : "Règle"} : ${n.rule.name}`),
+      ),
     );
   }
 
   async sendTest(id: string, ev: NotifyEvent) {
-    const ch = this.channels.get(id);
-    const url = this.channels.url(id);
-    if (!ch || !url) throw new HttpError(404, "Canal introuvable");
-    const body =
-      ch.kind === "slack"
-        ? buildSlackPayload(ev, this.opts.publicUrl)
-        : ch.kind === "webhook"
-          ? buildWebhookPayload(ev, this.opts.publicUrl)
-          : buildTeamsCard(ev, this.opts.publicUrl);
+    const target = this.channels.getTarget(id);
+    if (!target) throw new HttpError(404, "Canal introuvable");
     try {
-      await this.sendWithRetry(ch.kind, url, body, false);
+      await this.dispatchIncident(target, ev, false);
       this.channels.recordStatus(id, true, "Message de test envoyé");
+      this.channels.recordLog({
+        channelId: target.channel.id,
+        channelName: target.channel.name,
+        channelKind: target.channel.kind,
+        eventType: "test",
+        connectionId: ev.connectionId,
+        apiId: ev.apiId,
+        severity: ev.health,
+        summary: "Test manuel du canal",
+        ok: true,
+      });
     } catch (e) {
-      this.channels.recordStatus(id, false, e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      this.channels.recordStatus(id, false, msg);
+      this.channels.recordLog({
+        channelId: target.channel.id,
+        channelName: target.channel.name,
+        channelKind: target.channel.kind,
+        eventType: "test",
+        connectionId: ev.connectionId,
+        apiId: ev.apiId,
+        severity: ev.health,
+        summary: "Test manuel du canal",
+        ok: false,
+        errorMessage: msg,
+      });
       throw e;
     }
   }
 
-  private async sendWithRetry(kind: ChannelKind, url: string, body: unknown, retry = true) {
+  private async deliverIncident(target: ChannelDeliveryTarget, ev: NotifyEvent, retry: boolean, summary: string) {
+    try {
+      await this.dispatchIncident(target, ev, retry);
+      this.channels.recordStatus(target.channel.id, true, "Envoyé");
+      this.channels.recordLog({
+        channelId: target.channel.id,
+        channelName: target.channel.name,
+        channelKind: target.channel.kind,
+        eventType: `incident.${ev.type}`,
+        connectionId: ev.connectionId,
+        apiId: ev.apiId,
+        severity: ev.health,
+        summary,
+        ok: true,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.log.warn({ channelId: target.channel.id, err: msg }, "Notification en échec");
+      this.channels.recordStatus(target.channel.id, false, msg);
+      this.channels.recordLog({
+        channelId: target.channel.id,
+        channelName: target.channel.name,
+        channelKind: target.channel.kind,
+        eventType: `incident.${ev.type}`,
+        connectionId: ev.connectionId,
+        apiId: ev.apiId,
+        severity: ev.health,
+        summary,
+        ok: false,
+        errorMessage: msg,
+      });
+    }
+  }
+
+  private async deliverChange(target: ChannelDeliveryTarget, n: ChangeNotice, summary: string) {
+    try {
+      const { channel, url, secrets } = target;
+      if (channel.kind === "email") {
+        await this.sendEmail(channel, secrets, buildEmailChange(n, this.opts.publicUrl));
+      } else {
+        if (!url) throw new HttpError(400, "URL manquante");
+        const body =
+          channel.kind === "slack"
+            ? buildSlackChangePayload(n, this.opts.publicUrl)
+            : channel.kind === "discord"
+              ? buildDiscordChangePayload(n, this.opts.publicUrl)
+              : channel.kind === "webhook"
+                ? buildWebhookChangePayload(n, this.opts.publicUrl)
+                : customizeTeamsCard(buildChangeCard(n, this.opts.publicUrl), channel.teamsConfig, changeVars(n), "change");
+        await this.sendWithRetry(channel.kind, url, body, true, this.webhookOpts(channel, secrets, "change"));
+      }
+      this.channels.recordStatus(channel.id, true, "Envoyé");
+      this.channels.recordLog({
+        channelId: channel.id,
+        channelName: channel.name,
+        channelKind: channel.kind,
+        eventType: "change",
+        connectionId: n.connectionId,
+        apiId: n.change.apiId,
+        severity: n.change.status === "failed" ? "down" : "info",
+        summary,
+        ok: true,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.log.warn({ channelId: target.channel.id, err: msg }, "Notification de changement en échec");
+      this.channels.recordStatus(target.channel.id, false, msg);
+      this.channels.recordLog({
+        channelId: target.channel.id,
+        channelName: target.channel.name,
+        channelKind: target.channel.kind,
+        eventType: "change",
+        connectionId: n.connectionId,
+        apiId: n.change.apiId,
+        severity: n.change.status === "failed" ? "down" : "info",
+        summary,
+        ok: false,
+        errorMessage: msg,
+      });
+    }
+  }
+
+  private async deliverRule(target: ChannelDeliveryTarget, n: RuleNotice, summary: string) {
+    const event = n.event ?? "triggered";
+    try {
+      const { channel, url, secrets } = target;
+      if (channel.kind === "email") {
+        await this.sendEmail(channel, secrets, buildEmailRule(n, this.opts.publicUrl));
+      } else if (channel.kind === "pagerduty") {
+        const rk = secrets.routingKey;
+        if (!rk) throw new HttpError(400, "Clé PagerDuty absente");
+        const body = buildPagerDutyRulePayload(n, rk, this.opts.publicUrl);
+        await this.sendWithRetry("pagerduty", PAGERDUTY_EVENTS_URL, body, true);
+      } else if (channel.kind === "freshservice") {
+        await this.dispatchFreshserviceRule(target, n, true);
+      } else {
+        if (!url) throw new HttpError(400, "URL manquante");
+        const body =
+          channel.kind === "slack"
+            ? buildSlackRulePayload(n, this.opts.publicUrl)
+            : channel.kind === "discord"
+              ? buildDiscordRulePayload(n, this.opts.publicUrl)
+              : channel.kind === "webhook"
+                ? buildWebhookRulePayload(n, this.opts.publicUrl)
+                : customizeTeamsCard(
+                    buildRuleCard(n, this.opts.publicUrl),
+                    channel.teamsConfig,
+                    ruleVars(n),
+                    event === "resolved" ? "recovery" : "alert",
+                  );
+        await this.sendWithRetry(channel.kind, url, body, true, this.webhookOpts(channel, secrets, `rule.${event}`));
+      }
+      this.channels.recordStatus(channel.id, true, "Envoyé");
+      this.channels.recordLog({
+        channelId: channel.id,
+        channelName: channel.name,
+        channelKind: channel.kind,
+        eventType: `rule.${event}`,
+        connectionId: n.connectionId,
+        apiId: n.rule.apiId,
+        severity: n.rule.severity,
+        summary,
+        ok: true,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.log.warn({ channelId: target.channel.id, err: msg }, "Notification de règle en échec");
+      this.channels.recordStatus(target.channel.id, false, msg);
+      this.channels.recordLog({
+        channelId: target.channel.id,
+        channelName: target.channel.name,
+        channelKind: target.channel.kind,
+        eventType: `rule.${event}`,
+        connectionId: n.connectionId,
+        apiId: n.rule.apiId,
+        severity: n.rule.severity,
+        summary,
+        ok: false,
+        errorMessage: msg,
+      });
+    }
+  }
+
+  private async dispatchIncident(target: ChannelDeliveryTarget, ev: NotifyEvent, retry: boolean) {
+    const { channel, url, secrets } = target;
+    if (channel.kind === "email") {
+      await this.sendEmail(channel, secrets, buildEmailIncident(ev, this.opts.publicUrl));
+      return;
+    }
+    if (channel.kind === "pagerduty") {
+      const rk = secrets.routingKey;
+      if (!rk) throw new HttpError(400, "Clé PagerDuty absente");
+      await this.sendWithRetry("pagerduty", PAGERDUTY_EVENTS_URL, buildPagerDutyPayload(ev, rk, this.opts.publicUrl), retry);
+      return;
+    }
+    if (channel.kind === "freshservice") {
+      await this.dispatchFreshserviceIncident(target, ev, retry);
+      return;
+    }
+    if (!url) throw new HttpError(400, "URL manquante");
+    const body =
+      channel.kind === "slack"
+        ? buildSlackPayload(ev, this.opts.publicUrl)
+        : channel.kind === "discord"
+          ? buildDiscordPayload(ev, this.opts.publicUrl)
+          : channel.kind === "webhook"
+            ? buildWebhookPayload(ev, this.opts.publicUrl)
+            : customizeTeamsCard(
+                buildTeamsCard(ev, this.opts.publicUrl),
+                channel.teamsConfig,
+                incidentVars(ev),
+                ev.type === "resolved" ? "recovery" : ev.type === "test" ? "test" : "alert",
+              );
+    await this.sendWithRetry(channel.kind, url, body, retry, this.webhookOpts(channel, secrets, `incident.${ev.type}`));
+  }
+
+  private freshserviceAuthHeader(apiKey: string): string {
+    return `Basic ${Buffer.from(`${apiKey}:X`, "utf8").toString("base64")}`;
+  }
+
+  private async dispatchFreshserviceIncident(target: ChannelDeliveryTarget, ev: NotifyEvent, retry: boolean) {
+    const { channel, url, secrets } = target;
+    const cfg = channel.freshserviceConfig;
+    if (!cfg) throw new HttpError(400, "Configuration Freshservice absente");
+
+    if (cfg.mode === "webhook") {
+      if (!url) throw new HttpError(400, "URL Webhook Freshservice manquante");
+      const auth = secrets.freshserviceApiKey ? this.freshserviceAuthHeader(secrets.freshserviceApiKey) : null;
+      await this.sendWithRetry(
+        "webhook",
+        url,
+        fsIncidentWebhook(ev, cfg, this.opts.publicUrl),
+        retry,
+        { eventHeader: `incident.${ev.type}`, authHeaderName: "Authorization", authHeaderValue: auth },
+      );
+      return;
+    }
+
+    const apiKey = secrets.freshserviceApiKey;
+    if (!apiKey) throw new HttpError(400, "Clé API Freshservice absente");
+    const authOpts: SendWebhookOptions = {
+      authHeaderName: "Authorization",
+      authHeaderValue: this.freshserviceAuthHeader(apiKey),
+    };
+    const base = `https://${assertValidFreshserviceDomain(cfg.domain)}/api/v2/tickets`;
+    const dedupKey = `incident:${ev.connectionId}:${ev.apiId}`;
+
+    if (ev.type !== "test") {
+      const existingId = this.channels.getExternalRef(channel.id, dedupKey);
+      if (ev.type === "resolved") {
+        if (!existingId) return;
+        const dur = ev.resolvedAt ? formatDuration(Date.parse(ev.resolvedAt) - Date.parse(ev.startedAt)) : "";
+        await this.sendWithRetry(
+          "webhook",
+          `${base}/${encodeURIComponent(existingId)}/notes`,
+          { body: `<p>✅ Incident rétabli automatiquement par APIM Monitor${dur ? ` (durée : ${escapeHtml(dur)})` : ""}.</p>`, private: true },
+          retry,
+          authOpts,
+        );
+        if (cfg.autoResolve) {
+          await this.sendWithRetry(
+            "webhook",
+            `${base}/${encodeURIComponent(existingId)}`,
+            { status: 4 },
+            retry,
+            { ...authOpts, method: "PUT" },
+          );
+        }
+        this.channels.deleteExternalRef(channel.id, dedupKey);
+        return;
+      }
+
+      if (ev.type === "escalated" && existingId) {
+        await this.sendWithRetry(
+          "webhook",
+          `${base}/${encodeURIComponent(existingId)}/notes`,
+          { body: `<p>🔴 Aggravation détectée : passage de Dégradée à <strong>En panne</strong> (${escapeHtml(reasonLabel(ev.reason))}).</p>`, private: true },
+          retry,
+          authOpts,
+        );
+        await this.sendWithRetry(
+          "webhook",
+          `${base}/${encodeURIComponent(existingId)}`,
+          fsEscalationLevel(cfg),
+          retry,
+          { ...authOpts, method: "PUT" },
+        );
+        return;
+      }
+    }
+
+    const res = await this.sendWithRetry(
+      "webhook",
+      base,
+      fsIncidentTicket(ev, cfg, this.opts.publicUrl),
+      retry,
+      authOpts,
+    );
+    if (ev.type !== "test") {
+      try {
+        const data = (await res.json()) as { ticket?: { id?: number | string } };
+        if (data?.ticket?.id !== undefined) {
+          this.channels.setExternalRef(channel.id, dedupKey, String(data.ticket.id));
+        }
+      } catch {
+        // Réponse sans JSON exploitable
+      }
+    }
+  }
+
+  private async dispatchFreshserviceRule(target: ChannelDeliveryTarget, n: RuleNotice, retry: boolean) {
+    const { channel, url, secrets } = target;
+    const cfg = channel.freshserviceConfig;
+    if (!cfg) throw new HttpError(400, "Configuration Freshservice absente");
+    const event = n.event ?? "triggered";
+
+    if (cfg.mode === "webhook") {
+      if (!url) throw new HttpError(400, "URL Webhook Freshservice manquante");
+      const auth = secrets.freshserviceApiKey ? this.freshserviceAuthHeader(secrets.freshserviceApiKey) : null;
+      await this.sendWithRetry(
+        "webhook",
+        url,
+        fsRuleWebhook(n, cfg, this.opts.publicUrl),
+        retry,
+        { eventHeader: `rule.${event}`, authHeaderName: "Authorization", authHeaderValue: auth },
+      );
+      return;
+    }
+
+    const apiKey = secrets.freshserviceApiKey;
+    if (!apiKey) throw new HttpError(400, "Clé API Freshservice absente");
+    const authOpts: SendWebhookOptions = {
+      authHeaderName: "Authorization",
+      authHeaderValue: this.freshserviceAuthHeader(apiKey),
+    };
+    const base = `https://${assertValidFreshserviceDomain(cfg.domain)}/api/v2/tickets`;
+    const dedupKey = `rule:${n.connectionId}:${n.rule.id}`;
+
+    if (event === "resolved") {
+      const existingId = this.channels.getExternalRef(channel.id, dedupKey);
+      if (!existingId) return;
+      await this.sendWithRetry(
+        "webhook",
+        `${base}/${encodeURIComponent(existingId)}/notes`,
+        { body: `<p>✅ Règle « ${escapeHtml(n.rule.name)} » rétablie : ${escapeHtml(n.result.summary)}.</p>`, private: true },
+        retry,
+        authOpts,
+      );
+      if (cfg.autoResolve) {
+        await this.sendWithRetry(
+          "webhook",
+          `${base}/${encodeURIComponent(existingId)}`,
+          { status: 4 },
+          retry,
+          { ...authOpts, method: "PUT" },
+        );
+      }
+      this.channels.deleteExternalRef(channel.id, dedupKey);
+      return;
+    }
+
+    const res = await this.sendWithRetry(
+      "webhook",
+      base,
+      fsRuleTicket(n, cfg, this.opts.publicUrl),
+      retry,
+      authOpts,
+    );
+    try {
+      const data = (await res.json()) as { ticket?: { id?: number | string } };
+      if (data?.ticket?.id !== undefined) {
+        this.channels.setExternalRef(channel.id, dedupKey, String(data.ticket.id));
+      }
+    } catch {
+      // Réponse sans JSON exploitable
+    }
+  }
+
+  private async sendEmail(channel: ChannelDto, secrets: ChannelDeliveryTarget["secrets"], msg: EmailMessage) {
+    const ec = channel.emailConfig;
+    if (!ec) throw new HttpError(400, "Configuration SMTP absente");
+    const impl = this.opts.sendEmailImpl ?? sendSmtpEmail;
+    await impl(
+      {
+        host: ec.smtpHost,
+        port: ec.smtpPort,
+        security: ec.smtpSecurity,
+        user: ec.smtpUser,
+        pass: secrets.smtpPass ?? null,
+        from: ec.from,
+        to: ec.to,
+      },
+      msg,
+    );
+  }
+
+  private webhookOpts(channel: ChannelDto, secrets: ChannelDeliveryTarget["secrets"], eventHeader: string): SendWebhookOptions {
+    if (channel.kind !== "webhook") return {};
+    return {
+      eventHeader,
+      authHeaderName: channel.webhookConfig?.authHeaderName ?? null,
+      authHeaderValue: secrets.authHeaderValue ?? null,
+      hmacSecret: secrets.hmacSecret ?? null,
+      customHeaders: channel.webhookConfig?.customHeaders,
+    };
+  }
+
+  private async sendWithRetry(
+    kind: ChannelKind,
+    url: string,
+    body: unknown,
+    retry = true,
+    webhookOpts: SendWebhookOptions = {},
+  ) {
     const delays = retry ? (this.opts.retryDelaysMs ?? [1000, 4000]) : [];
     for (let attempt = 0; ; attempt++) {
       try {
-        return await sendWebhook(kind, url, body, this.opts.allowedHosts, this.opts.fetchImpl);
+        return await sendWebhook(kind, url, body, this.opts.allowedHosts, this.opts.fetchImpl, undefined, webhookOpts);
       } catch (e) {
         if (e instanceof HttpError || attempt >= delays.length) throw e;
         await new Promise((r) => setTimeout(r, delays[attempt]));

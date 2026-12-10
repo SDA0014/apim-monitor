@@ -7,11 +7,11 @@ import CommandPalette from "./components/layout/CommandPalette.vue";
 import { tvFullscreen } from "./lib/shell";
 
 const route = useRoute();
-const isLoginRoute = computed(() => route.name === "login");
+const isStandaloneRoute = computed(() => route.name === "login" || route.name === "public-status");
 </script>
 
 <template>
-  <template v-if="isLoginRoute">
+  <template v-if="isStandaloneRoute">
     <RouterView />
   </template>
 

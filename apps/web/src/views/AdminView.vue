@@ -329,7 +329,7 @@ function historyDays(r: TestResult): string {
       </ul>
     </template>
 
-    <ChannelsPanel v-else-if="activeTab === 'channels' && canManageChannels" />
+    <ChannelsPanel v-else-if="activeTab === 'channels' && canManageChannels" :connections="list.data.value" />
     <RulesPanel v-else-if="activeTab === 'rules'" :connections="list.data.value" />
     <MaintenancePanel v-else-if="activeTab === 'maintenance'" :connections="list.data.value" />
     <UsersPanel v-else-if="activeTab === 'users' && canManageUsers" :connections="list.data.value" />

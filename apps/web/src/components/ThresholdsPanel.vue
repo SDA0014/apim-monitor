@@ -34,6 +34,15 @@ const form = reactive({
   errorCodes: ["5xx"] as string[],
   ignoredCodes: [] as number[],
   allowedIps: [] as string[],
+  enableErrors: true,
+  enableLatency: true,
+  enableTrafficDrop: true,
+  enableSilence: true,
+  enableOperationErrors: true,
+  confirmChecks: null as number | null,
+  resolveChecks: null as number | null,
+  runbookUrl: "",
+  customMessage: "",
 });
 
 const savedMsg = ref("");
@@ -51,6 +60,15 @@ watch(
     form.errorCodes = [...(t.errorCodes ?? ["5xx"])];
     form.ignoredCodes = [...(t.ignoredCodes ?? [])];
     form.allowedIps = [...(t.allowedIps ?? [])];
+    form.enableErrors = t.enableErrors !== false;
+    form.enableLatency = t.enableLatency !== false;
+    form.enableTrafficDrop = t.enableTrafficDrop !== false;
+    form.enableSilence = t.enableSilence !== false;
+    form.enableOperationErrors = t.enableOperationErrors !== false;
+    form.confirmChecks = t.confirmChecks ?? null;
+    form.resolveChecks = t.resolveChecks ?? null;
+    form.runbookUrl = t.runbookUrl ?? "";
+    form.customMessage = t.customMessage ?? "";
   },
   { immediate: true },
 );
@@ -77,6 +95,15 @@ const save = useMutation({
       errorCodes: form.errorCodes,
       ignoredCodes: form.ignoredCodes,
       allowedIps: form.allowedIps,
+      enableErrors: form.enableErrors,
+      enableLatency: form.enableLatency,
+      enableTrafficDrop: form.enableTrafficDrop,
+      enableSilence: form.enableSilence,
+      enableOperationErrors: form.enableOperationErrors,
+      confirmChecks: form.confirmChecks || null,
+      resolveChecks: form.resolveChecks || null,
+      runbookUrl: form.runbookUrl.trim() || null,
+      customMessage: form.customMessage.trim() || null,
     }),
   onSuccess: () => {
     errorMsg.value = "";
@@ -166,6 +193,38 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
       <HttpCodesConfig v-model:error-codes="form.errorCodes" v-model:ignored-codes="form.ignoredCodes" />
 
       <AllowedIpsConfig v-model:allowed-ips="form.allowedIps" />
+
+      <!-- Critères de santé activés, anti-bruit & contexte Runbook -->
+      <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/40">
+        <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Critères actifs, anti-bruit &amp; contexte d'alerte</div>
+        <div class="flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-700 dark:text-slate-300">
+          <label class="flex items-center gap-1.5"><input v-model="form.enableErrors" type="checkbox" /> Taux d'erreurs HTTP</label>
+          <label class="flex items-center gap-1.5"><input v-model="form.enableLatency" type="checkbox" /> Latence p95</label>
+          <label class="flex items-center gap-1.5"><input v-model="form.enableTrafficDrop" type="checkbox" /> Chute de trafic vs veille</label>
+          <label class="flex items-center gap-1.5"><input v-model="form.enableSilence" type="checkbox" /> Silence total (0 req.)</label>
+          <label class="flex items-center gap-1.5"><input v-model="form.enableOperationErrors" type="checkbox" /> Route isolée en erreur</label>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-4">
+          <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Vérifs avant incident
+            <input v-model.number="form.confirmChecks" type="number" min="1" max="20" placeholder="Défaut serveur" :class="field" />
+          </label>
+          <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Vérifs avant rétablissement
+            <input v-model.number="form.resolveChecks" type="number" min="1" max="20" placeholder="Défaut serveur" :class="field" />
+          </label>
+          <label class="block text-xs font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
+            Lien Runbook (procédure d'astreinte)
+            <input v-model="form.runbookUrl" type="url" maxlength="512" placeholder="https://wiki.exemple.fr/runbooks/apim" class="input-surface mt-1 w-full px-3 py-1.5 text-xs" />
+          </label>
+        </div>
+
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Consigne / Message personnalisé injecté dans les alertes
+          <input v-model="form.customMessage" maxlength="300" placeholder="Ex : Vérifier la santé SQL & contacter l'astreinte Core API." class="input-surface mt-1 w-full px-3 py-1.5 text-xs" />
+        </label>
+      </div>
 
       <p v-if="errorMsg" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ errorMsg }}</p>
       <p v-if="savedMsg" class="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">{{ savedMsg }}</p>

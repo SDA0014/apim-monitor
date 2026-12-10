@@ -18,6 +18,7 @@ import type {
   OperationSummary,
   Range,
   RequestFilter,
+  RuleWindow,
   StatusCount,
   TimePoint,
   TraceResult,
@@ -28,6 +29,8 @@ import type {
 const SAFE_API_ID = /^[\w.\-]{1,128}$/;
 const SAFE_CORRELATION_ID = /^[\w.\-]{4,128}$/;
 const SAFE_SEARCH = /^[\w.\-/ :]{1,120}$/;
+const SAFE_SUBSCRIPTION = /^[\w.\-/ ()]{1,128}$/;
+const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
 
 // Requêtes sans API résolue (ex: 404 sur une route inconnue): ApiId vide dans les logs.
 const UNRESOLVED = "_unresolved";
@@ -55,7 +58,7 @@ function aggWithCodes(th: HealthThresholds): string {
   ].join(", ");
 }
 
-const SPARK_BIN: Record<Range, string> = { "1h": "5m", "6h": "30m", "24h": "2h", "7d": "12h" };
+const SPARK_BIN: Record<RuleWindow, string> = { "5m": "1m", "15m": "1m", "1h": "5m", "6h": "30m", "24h": "2h", "7d": "12h" };
 
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 
@@ -108,7 +111,7 @@ export class LogAnalyticsService implements MetricsService {
     if (!SAFE_API_ID.test(apiId)) throw new HttpError(400, "apiId invalide");
   }
 
-  async overview(range: Range): Promise<ApiSummary[]> {
+  async overview(range: RuleWindow): Promise<ApiSummary[]> {
     const { ago } = RANGE_KQL[range];
     const W = HEALTH_WINDOW_MIN;
     const OFF = BASELINE_OFFSET_MIN;
@@ -332,7 +335,7 @@ export class LogAnalyticsService implements MetricsService {
     });
   }
 
-  async consumers(range: Range, apiId?: string): Promise<ConsumerSummary[]> {
+  async consumers(range: RuleWindow, apiId?: string): Promise<ConsumerSummary[]> {
     if (apiId) this.checkApiId(apiId);
     const { ago } = RANGE_KQL[range];
     const th = this.getThresholds(apiId);
@@ -392,7 +395,7 @@ export class LogAnalyticsService implements MetricsService {
     });
   }
 
-  async operations(apiId: string, range: Range): Promise<OperationSummary[]> {
+  async operations(apiId: string, range: RuleWindow): Promise<OperationSummary[]> {
     this.checkApiId(apiId);
     const { ago } = RANGE_KQL[range];
     const th = this.getThresholds(apiId);
@@ -421,7 +424,7 @@ export class LogAnalyticsService implements MetricsService {
     });
   }
 
-  async statusCodes(apiId: string, range: Range): Promise<StatusCount[]> {
+  async statusCodes(apiId: string, range: RuleWindow): Promise<StatusCount[]> {
     this.checkApiId(apiId);
     const { ago } = RANGE_KQL[range];
     const ipCond = kqlAllowedIpCondition(this.getThresholds(apiId).allowedIps);
@@ -442,18 +445,52 @@ export class LogAnalyticsService implements MetricsService {
   // Explorateur de requêtes: remplace l'ouverture de Log Analytics pour les investigations courantes.
   async requests(range: Range, filter: RequestFilter): Promise<GatewayRequestLog[]> {
     const { ago } = RANGE_KQL[range];
-    const clauses: string[] = [`TimeGenerated > ago(${ago})`];
+    const clauses: string[] = [];
+    if (filter.from) {
+      const fromMs = Date.parse(filter.from);
+      if (!Number.isFinite(fromMs)) throw new HttpError(400, "Date de début invalide");
+      clauses.push(`TimeGenerated >= datetime('${new Date(fromMs).toISOString()}')`);
+    } else {
+      clauses.push(`TimeGenerated > ago(${ago})`);
+    }
+    if (filter.to) {
+      const toMs = Date.parse(filter.to);
+      if (!Number.isFinite(toMs)) throw new HttpError(400, "Date de fin invalide");
+      clauses.push(`TimeGenerated <= datetime('${new Date(toMs).toISOString()}')`);
+    }
     if (filter.apiId) {
       this.checkApiId(filter.apiId);
     }
+    if (filter.method) {
+      const method = filter.method.trim().toUpperCase();
+      if (!ALLOWED_METHODS.has(method)) throw new HttpError(400, "Méthode HTTP invalide");
+      clauses.push(`Method == "${method}"`);
+    }
+    if (filter.code !== undefined) {
+      const code = Math.trunc(filter.code);
+      if (!Number.isInteger(code) || code < 100 || code > 599) throw new HttpError(400, "Code HTTP invalide");
+      clauses.push(`ResponseCode == ${code}`);
+    }
+    if (filter.minMs !== undefined) {
+      if (!Number.isFinite(filter.minMs) || filter.minMs < 0) throw new HttpError(400, "Seuil de latence invalide");
+      clauses.push(`TotalTime >= ${Math.round(filter.minMs)}`);
+    }
+    if (filter.subscription) {
+      const sub = filter.subscription.trim();
+      if (!SAFE_SUBSCRIPTION.test(sub)) throw new HttpError(400, "Abonnement APIM invalide");
+      clauses.push(sub === "(sans abonnement)" ? `isempty(ApimSubscriptionId)` : `ApimSubscriptionId == "${sub}"`);
+    }
+
     const status = filter.status ?? "errors";
     const th = this.getThresholds(filter.apiId);
     const ignored = (th.ignoredCodes ?? []).filter((c) => Number.isInteger(c) && c >= 100 && c <= 599);
     const notIgnored = ignored.length > 0 ? ` and ResponseCode !in (${ignored.join(", ")})` : "";
-    if (status === "errors") clauses.push(`(${kqlErrorCondition(th)} or ${kqlClient4xxCondition(th)})`);
-    else if (status === "5xx") clauses.push(`(ResponseCode >= 500${notIgnored})`);
-    else if (status === "4xx") clauses.push(`(ResponseCode >= 400 and ResponseCode < 500${notIgnored})`);
-    else if (status === "slow") clauses.push(`TotalTime >= 1000`);
+    if (filter.code === undefined) {
+      if (status === "errors") clauses.push(`(${kqlErrorCondition(th)} or ${kqlClient4xxCondition(th)})`);
+      else if (status === "5xx") clauses.push(`(ResponseCode >= 500${notIgnored})`);
+      else if (status === "4xx") clauses.push(`(ResponseCode >= 400 and ResponseCode < 500${notIgnored})`);
+      else if (status === "slow") clauses.push(`TotalTime >= 1000`);
+    }
 
     const ipExpr = filter.apiId
       ? kqlAllowedIpCondition(th.allowedIps)
@@ -464,11 +501,13 @@ export class LogAnalyticsService implements MetricsService {
     if (filter.q) {
       const q = filter.q.trim();
       if (!SAFE_SEARCH.test(q)) throw new HttpError(400, "Critère de recherche invalide");
-      searchClause = `| where CorrelationId has "${q}" or OperationId has "${q}" or ApiId has "${q}" or CallerIpAddress has "${q}"`;
+      searchClause = `| where CorrelationId has "${q}" or OperationId has "${q}" or ApiId has "${q}" or CallerIpAddress has "${q}" or ApimSubscriptionId has "${q}"`;
     }
 
     const limit = Math.min(200, Math.max(1, filter.limit ?? 100));
-    const rows = await this.query(`
+    const querySpan = filter.from || filter.to ? "P30D" : undefined;
+    const rows = await this.query(
+      `
       ApiManagementGatewayLogs
       | where ${clauses.join(" and ")}
       ${NORM}
@@ -477,13 +516,15 @@ export class LogAnalyticsService implements MetricsService {
       ${searchClause}
       | extend BackendMs = tolong(coalesce(BackendTime, 0))
       | extend GatewayMs = tolong(max_of(0.0, todouble(TotalTime) - todouble(BackendMs)))
-      | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, CallerIpAddress, LastErrorSource, LastErrorReason, LastErrorMessage
+      | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, CallerIpAddress, ApimSubscriptionId, ProductId, RequestSize, ResponseSize, LastErrorSource, LastErrorReason, LastErrorMessage
       | order by TimeGenerated desc
-      | take ${limit}`);
+      | take ${limit}`,
+      querySpan,
+    );
 
     const mapped = rows.map((r) => {
-      const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, correlationId, callerIp, errSource, errReason, errMsg] =
-        r as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null, string | null];
+      const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, correlationId, callerIp, subscription, product, requestSize, responseSize, errSource, errReason, errMsg] =
+        r as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null, number | null, number | null, string | null, string | null, string | null];
       return {
         time: new Date(time).toISOString(),
         apiId,
@@ -496,12 +537,16 @@ export class LogAnalyticsService implements MetricsService {
         gatewayTimeMs: Math.round(num(gatewayTimeMs)),
         correlationId: String(correlationId ?? ""),
         callerIp: callerIp && String(callerIp).trim() ? String(callerIp).trim() : null,
+        subscription: subscription && String(subscription).trim() ? String(subscription).trim() : null,
+        product: product && String(product).trim() ? String(product).trim() : null,
+        requestSize: requestSize === null || requestSize === undefined ? null : Math.round(num(requestSize)),
+        responseSize: responseSize === null || responseSize === undefined ? null : Math.round(num(responseSize)),
         errorSource: errSource ? String(errSource) : null,
         errorReason: errReason ? String(errReason) : null,
         errorMessage: errMsg ? String(errMsg).slice(0, 240) : null,
       };
     });
-    if (filter.apiId) return mapped;
+    if (filter.apiId || filter.code !== undefined) return mapped;
     return mapped.filter((item) => {
       const apiTh = this.getThresholds(item.apiId);
       if (!matchesAllowedIp(item.callerIp, apiTh.allowedIps)) return false;
@@ -523,7 +568,7 @@ export class LogAnalyticsService implements MetricsService {
        ${NORM}
        | extend BackendMs = tolong(coalesce(BackendTime, 0))
        | extend GatewayMs = tolong(max_of(0.0, todouble(TotalTime) - todouble(BackendMs)))
-       | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, CallerIpAddress, LastErrorSource, LastErrorReason, LastErrorMessage
+       | project TimeGenerated, ApiId, OperationId = iff(isempty(OperationId), "(non résolue)", OperationId), Method, ResponseCode, BackendResponseCode, TotalTime, BackendMs, GatewayMs, CorrelationId, CallerIpAddress, ApimSubscriptionId, ProductId, RequestSize, ResponseSize, LastErrorSource, LastErrorReason, LastErrorMessage
        | take 1`,
       "P7D",
     );
@@ -533,8 +578,8 @@ export class LogAnalyticsService implements MetricsService {
       return { correlationId, found: false, request: null, spans: [], exceptions: [], linkedApps: apps.map((a) => a.name) };
     }
 
-    const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, corr, callerIp, errSource, errReason, errMsg] =
-      row as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null, string | null];
+    const [time, apiId, operation, method, responseCode, backendResponseCode, totalTimeMs, backendTimeMs, gatewayTimeMs, corr, callerIp, subscription, product, requestSize, responseSize, errSource, errReason, errMsg] =
+      row as [Date, string, string, string, number, number | null, number, number, number, string, string | null, string | null, string | null, number | null, number | null, string | null, string | null, string | null];
 
     const reqLog: GatewayRequestLog = {
       time: new Date(time).toISOString(),
@@ -548,6 +593,10 @@ export class LogAnalyticsService implements MetricsService {
       gatewayTimeMs: Math.round(num(gatewayTimeMs)),
       correlationId: String(corr ?? correlationId),
       callerIp: callerIp && String(callerIp).trim() ? String(callerIp).trim() : null,
+      subscription: subscription && String(subscription).trim() ? String(subscription).trim() : null,
+      product: product && String(product).trim() ? String(product).trim() : null,
+      requestSize: requestSize === null || requestSize === undefined ? null : Math.round(num(requestSize)),
+      responseSize: responseSize === null || responseSize === undefined ? null : Math.round(num(responseSize)),
       errorSource: errSource ? String(errSource) : null,
       errorReason: errReason ? String(errReason) : null,
       errorMessage: errMsg ? String(errMsg).slice(0, 240) : null,
@@ -649,7 +698,7 @@ export class LogAnalyticsService implements MetricsService {
 
   // Déploiements, changements de configuration, échanges de slot, redémarrages et modifications d'API,
   // lus dans le journal d'activité Azure (table AzureActivity du même workspace).
-  async changes(range: Range): Promise<ChangesResult> {
+  async changes(range: RuleWindow): Promise<ChangesResult> {
     const { ago } = RANGE_KQL[range];
     let rows;
     try {
@@ -685,7 +734,7 @@ export class LogAnalyticsService implements MetricsService {
   }
 
   // Télémétrie backend: pour chaque Function App, requêtes, échecs, exceptions, dépendances et instances (Application Insights).
-  async backend(apps: FunctionAppRef[], range: Range): Promise<FunctionAppBackend[]> {
+  async backend(apps: FunctionAppRef[], range: RuleWindow): Promise<FunctionAppBackend[]> {
     const q = backendQueries(range);
     return Promise.all(
       apps.map(async (app) => {

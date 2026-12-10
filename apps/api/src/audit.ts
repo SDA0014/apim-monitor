@@ -9,6 +9,9 @@ export type AuditCategory =
   | "threshold"
   | "rule"
   | "maintenance"
+  | "incident"
+  | "probe"
+  | "status_share"
   | "user"
   | "sso";
 

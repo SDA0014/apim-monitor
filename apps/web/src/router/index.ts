@@ -14,7 +14,9 @@ export const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: "/login", name: "login", component: () => import("../views/LoginView.vue"), meta: { title: "Connexion", public: true } },
+    { path: "/public/status/:token", name: "public-status", component: () => import("../views/PublicStatusView.vue"), meta: { title: "Statut Public", public: true } },
     { path: "/", name: "overview", component: () => import("../views/OverviewView.vue"), meta: { title: "Vue d'ensemble" } },
+    { path: "/global", name: "global", component: () => import("../views/GlobalOverviewView.vue"), meta: { title: "Plateformes" } },
     { path: "/status", name: "status", component: () => import("../views/StatusView.vue"), meta: { title: "Statut Métier" } },
     { path: "/topology", name: "topology", component: () => import("../views/TopologyView.vue"), meta: { title: "Topologie" } },
     { path: "/explorer", name: "explorer", component: () => import("../views/ExplorerView.vue"), meta: { title: "Explorateur de requêtes" } },

@@ -26,6 +26,7 @@ const openIncidents = computed(() => (incidents.data.value ?? []).filter((i) => 
 
 const links: { label: string; to: string; names: string[]; badge?: boolean }[] = [
   { label: "Vue d'ensemble", to: "/", names: ["overview", "api"] },
+  { label: "Plateformes", to: "/global", names: ["global"] },
   { label: "Statut", to: "/status", names: ["status"] },
   { label: "Topologie", to: "/topology", names: ["topology"] },
   { label: "Explorateur", to: "/explorer", names: ["explorer"] },

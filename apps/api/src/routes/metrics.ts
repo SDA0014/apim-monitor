@@ -1,14 +1,17 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
 import { resolveRequestPrincipal } from "../auth.js";
+import type { ChannelRepo } from "../channels.js";
 import { annotateChanges, concernsApi } from "../changes.js";
 import { config } from "../config.js";
 import type { ConnectionRepo } from "../connections.js";
 import { HttpError } from "../errors.js";
 import type { FunctionAppRepo } from "../functionApps.js";
-import { CONNECTION_SCOPE, type IncidentRepo } from "../incidents.js";
+import { CONNECTION_SCOPE, type IncidentDto, type IncidentRepo } from "../incidents.js";
 import { reasonLabel } from "../labels.js";
 import type { MaintenanceRepo } from "../maintenances.js";
+import type { SyntheticProbeRepo } from "../probes.js";
+import { computeErrorBudget, type RollupRepo, type StatusShareRepo } from "../rollups.js";
 import type { WatchRuleRepo } from "../rules.js";
 import type { MetricsRegistry } from "../services/registry.js";
 import { createRateLimiter } from "../rateLimit.js";
@@ -28,6 +31,12 @@ const requestsQuerySchema = z.object({
   status: z.enum(["all", "errors", "5xx", "4xx", "slow"]).default("errors"),
   q: z.string().max(120).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(100),
+  method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]).optional(),
+  code: z.coerce.number().int().min(100).max(599).optional(),
+  subscription: z.string().trim().max(128).optional(),
+  minMs: z.coerce.number().min(0).max(600_000).optional(),
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
 });
 
 export async function metricsRoutes(
@@ -40,15 +49,19 @@ export async function metricsRoutes(
     thresholds: ThresholdRepo;
     rules: WatchRuleRepo;
     maintenances: MaintenanceRepo;
+    channels?: ChannelRepo;
+    probes?: SyntheticProbeRepo;
+    rollups?: RollupRepo;
+    statusShares?: StatusShareRepo;
     users?: UserRepo;
     ssoSettings?: SsoSettingsRepo;
   },
 ) {
-  const { registry, repo, incidents, functionApps, thresholds, rules, maintenances, users, ssoSettings } = opts;
+  const { registry, repo, incidents, functionApps, thresholds, rules, maintenances, channels, probes, rollups, statusShares, users, ssoSettings } = opts;
   const heavyMetricsLimit = createRateLimiter({ windowMs: 60_000, max: 30, keyPrefix: "metrics-heavy" });
 
   app.addHook("preHandler", async (req) => {
-    if (req.url === "/api/health") return;
+    if (req.url === "/api/health" || req.url.startsWith("/api/public/status/")) return;
     if (!users) return;
     const sso = ssoSettings?.getRuntime();
     const adminGroup = sso?.adminGroup ?? config.ENTRA_ADMIN_GROUP;
@@ -71,6 +84,128 @@ export async function metricsRoutes(
   };
 
   app.get("/api/health", async () => ({ status: "ok" }));
+
+  const enrichIncidents = (connectionId: string, list: IncidentDto[]): IncidentDto[] => {
+    const counts = incidents.countNotesByIncident(list.map((i) => i.id));
+    const extRefs = channels?.listExternalRefsForConnection(connectionId);
+    return list.map((inc) => ({
+      ...inc,
+      notesCount: counts.get(inc.id) ?? 0,
+      externalTicket: !inc.resolvedAt ? (extRefs?.get(inc.apiId) ?? null) : null,
+    }));
+  };
+
+  // Vue consolidée multi-connexions autorisées.
+  app.get("/api/global/overview", { preHandler: heavyMetricsLimit }, async (req) => {
+    const { range } = rangeSchema.parse(req.query);
+    const adminGroup = ssoSettings?.getRuntime().adminGroup ?? config.ENTRA_ADMIN_GROUP;
+    const principal = users ? resolveRequestPrincipal(req, users, adminGroup ?? undefined) : null;
+    const conns = repo
+      .list()
+      .filter((c) => c.enabled && (!principal || canAccessConnection(principal.allowedConnections, c.id)));
+
+    const items = await Promise.all(
+      conns.map(async (c) => {
+        const svc = registry.get(c.id);
+        const mList = maintenances.list(c.id);
+        const openInc = incidents.list(c.id, 100).filter((i) => !i.resolvedAt);
+        const connProbes = probes?.list(c.id).filter((p) => p.enabled) ?? [];
+        const failingProbes = connProbes.filter((p) => p.lastOk === false).length;
+        const activeGlobalMaintenance = mList.some((m) => m.active && m.apiId === null);
+
+        if (!svc) {
+          return {
+            id: c.id,
+            name: c.name,
+            kind: c.kind,
+            status: "unreachable" as const,
+            totalApis: 0,
+            healthyApis: 0,
+            degradedApis: 0,
+            downApis: 0,
+            unknownApis: 0,
+            openIncidentsCount: openInc.length,
+            totalRequests: 0,
+            totalErrors: 0,
+            avgP95Ms: 0,
+            availability: 1,
+            probesTotal: connProbes.length,
+            failingProbes,
+            error: "Source indisponible",
+          };
+        }
+
+        try {
+          const allApis = await svc.overview(range);
+          const apis = allApis.filter((a) => a.apiId !== "_unresolved");
+          const totalRequests = apis.reduce((s, a) => s + a.requests, 0);
+          const totalErrors = apis.reduce((s, a) => s + a.errors, 0);
+          const avgP95Ms = totalRequests
+            ? Math.round(apis.reduce((s, a) => s + a.p95Ms * a.requests, 0) / totalRequests)
+            : 0;
+          const availability = totalRequests ? Math.max(0, (totalRequests - totalErrors) / totalRequests) : 1;
+          const healthyApis = apis.filter((a) => a.health === "ok").length;
+          const degradedApis = apis.filter((a) => a.health === "degraded").length;
+          const downApis = apis.filter((a) => a.health === "down").length;
+          const unknownApis = apis.filter((a) => a.health === "unknown").length;
+          const status =
+            downApis > 0
+              ? ("major_outage" as const)
+              : degradedApis > 0
+                ? ("degraded" as const)
+                : activeGlobalMaintenance
+                  ? ("maintenance" as const)
+                  : ("operational" as const);
+
+          return {
+            id: c.id,
+            name: c.name,
+            kind: c.kind,
+            status,
+            totalApis: apis.length,
+            healthyApis,
+            degradedApis,
+            downApis,
+            unknownApis,
+            openIncidentsCount: openInc.length,
+            totalRequests,
+            totalErrors,
+            avgP95Ms,
+            availability,
+            probesTotal: connProbes.length,
+            failingProbes,
+            error: null,
+          };
+        } catch (e) {
+          return {
+            id: c.id,
+            name: c.name,
+            kind: c.kind,
+            status: "unreachable" as const,
+            totalApis: 0,
+            healthyApis: 0,
+            degradedApis: 0,
+            downApis: 0,
+            unknownApis: 0,
+            openIncidentsCount: openInc.length,
+            totalRequests: 0,
+            totalErrors: 0,
+            avgP95Ms: 0,
+            availability: 1,
+            probesTotal: connProbes.length,
+            failingProbes,
+            error: e instanceof Error ? e.message : "Erreur de lecture source",
+          };
+        }
+      }),
+    );
+
+    return {
+      generatedAt: new Date().toISOString(),
+      range,
+      connections: items,
+    };
+  });
 
   // Liste publique pour le sélecteur: filtrée selon les connexions autorisées de l'utilisateur connecté.
   app.get("/api/connections", async (req) => {
@@ -106,69 +241,143 @@ export async function metricsRoutes(
     return { rules: rules.list(connectionId), events: rules.listEvents(connectionId, 50) };
   });
 
+  // Résumé sans secret des canaux actifs routés sur cette connexion (pour aperçu & ciblage des règles).
+  app.get("/api/c/:connectionId/channels", async (req) => {
+    const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
+    if (!repo.get(connectionId)) throw new HttpError(404, "Connexion introuvable");
+    return channels?.listPublicForConnection(connectionId) ?? [];
+  });
+
   app.get("/api/c/:connectionId/maintenances", async (req) => {
     const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
     if (!repo.get(connectionId)) throw new HttpError(404, "Connexion introuvable");
     return maintenances.list(connectionId);
   });
 
-  // Page Statut Métier / Mode Écran TV: état global + historique par jour (7 j) + maintenances.
-  app.get("/api/c/:connectionId/status-page", { preHandler: heavyMetricsLimit }, async (req) => {
-    const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
+  const buildStatusPage = async (connectionId: string, daysWindow: 7 | 30 | 90, isPublic = false) => {
     const conn = repo.get(connectionId);
-    if (!conn) throw new HttpError(404, "Connexion introuvable");
-    const svc = metricsFor(req);
+    if (!conn || !conn.enabled) throw new HttpError(404, "Connexion introuvable ou désactivée");
+    const svc = registry.get(connectionId);
+    if (!svc) throw new HttpError(404, "Connexion introuvable ou désactivée");
+
     const th = thresholds.get(connectionId);
     const [overview, mList] = await Promise.all([svc.overview("7d"), Promise.resolve(maintenances.list(connectionId))]);
     const apis = overview.filter((a) => a.apiId !== "_unresolved");
 
     const storedInc = incidents.list(connectionId, 50);
-    const allIncidents = storedInc.length || conn.kind !== "mock" ? storedInc : (svc.demoIncidents?.() ?? []);
-    const openIncidents = allIncidents.filter((i) => !i.resolvedAt);
+    const rawIncidents = storedInc.length || conn.kind !== "mock" ? storedInc : (svc.demoIncidents?.() ?? []);
+    const allIncidents = isPublic ? rawIncidents : enrichIncidents(connectionId, rawIncidents);
+    const openIncidents = allIncidents
+      .filter((i) => !i.resolvedAt)
+      .map((i) =>
+        isPublic
+          ? {
+              id: i.id,
+              connectionId: i.connectionId,
+              apiId: i.apiId,
+              health: i.health,
+              reason: i.reason,
+              startedAt: i.startedAt,
+              resolvedAt: i.resolvedAt,
+              acknowledgedAt: i.acknowledgedAt,
+              acknowledgedBy: null,
+              resolvedBy: null,
+            }
+          : i,
+      );
 
-    // Construit les 7 derniers jours civils (UTC ISO YYYY-MM-DD).
+    // Construit les N derniers jours civils (UTC ISO YYYY-MM-DD).
     const today = new Date();
-    const dayKeys = Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(today.getTime() - (6 - i) * 86_400_000);
+    const dayKeys = Array.from({ length: daysWindow }, (_, i) => {
+      const d = new Date(today.getTime() - (daysWindow - 1 - i) * 86_400_000);
       return d.toISOString().slice(0, 10);
     });
+
+    const rollupRows = daysWindow > 7 && rollups ? rollups.listForConnection(connectionId, daysWindow) : [];
+    const rollupByApiDay = new Map<string, { req: number; err: number }>();
+    for (const r of rollupRows) {
+      rollupByApiDay.set(`${r.apiId}|${r.day}`, { req: r.requests, err: r.errors5xx });
+    }
+
+    const budgetInputs: { requests: number; errors5xx: number }[] = [];
 
     const apiDays = await Promise.all(
       apis.map(async (a) => {
         const pts = await svc.timeseries(a.apiId, "7d").catch(() => []);
-        const byDay = new Map<string, { req: number; err: number }>();
+        const byDay7d = new Map<string, { req: number; err: number }>();
         for (const p of pts) {
           const k = p.t.slice(0, 10);
-          const cur = byDay.get(k) ?? { req: 0, err: 0 };
+          const cur = byDay7d.get(k) ?? { req: 0, err: 0 };
           cur.req += p.requests;
           cur.err += p.errors;
-          byDay.set(k, cur);
+          byDay7d.set(k, cur);
         }
+        let periodReq = 0;
+        let periodErr = 0;
         const days = dayKeys.map((date) => {
-          const d = byDay.get(date);
+          const from7d = byDay7d.get(date);
+          const fromRollup = rollupByApiDay.get(`${a.apiId}|${date}`);
+          const d = from7d && (!fromRollup || from7d.req >= fromRollup.req) ? from7d : (fromRollup ?? from7d);
           if (!d || d.req === 0) return { date, status: "no_data" as const, availability: 1, requests: 0, errors: 0 };
+          periodReq += d.req;
+          periodErr += d.err;
+          budgetInputs.push({ requests: d.req, errors5xx: d.err });
           const rate = d.err / d.req;
           const avail = Math.max(0, (d.req - d.err) / d.req);
           const status = rate >= th.downErrorRate ? ("down" as const) : rate >= th.degradedErrorRate ? ("degraded" as const) : ("ok" as const);
           return { date, status, availability: avail, requests: d.req, errors: d.err };
         });
         const activeM = mList.find((m) => m.active && (m.apiId === null || m.apiId === a.apiId));
+        const availabilityPeriod = periodReq > 0 ? Math.max(0, (periodReq - periodErr) / periodReq) : a.availability;
         return {
           apiId: a.apiId,
           health: a.health,
           healthReason: a.healthReason,
           availability7d: a.availability,
+          availabilityPeriod,
           p95Ms: a.p95Ms,
           requests7d: a.requests,
+          requestsPeriod: periodReq || a.requests,
           inMaintenance: Boolean(activeM),
           days,
         };
       }),
     );
 
-    const totalReq = apis.reduce((s, a) => s + a.requests, 0);
-    const totalErr = apis.reduce((s, a) => s + a.errors, 0);
-    const globalAvailability7d = totalReq ? Math.max(0, (totalReq - totalErr) / totalReq) : 1;
+    const totalReq7d = apis.reduce((s, a) => s + a.requests, 0);
+    const totalErr7d = apis.reduce((s, a) => s + a.errors, 0);
+    const globalAvailability7d = totalReq7d ? Math.max(0, (totalReq7d - totalErr7d) / totalReq7d) : 1;
+    const periodTotals = budgetInputs.reduce(
+      (acc, r) => ({ req: acc.req + r.requests, err: acc.err + r.errors5xx }),
+      { req: 0, err: 0 },
+    );
+    const globalAvailabilityPeriod = periodTotals.req
+      ? Math.max(0, (periodTotals.req - periodTotals.err) / periodTotals.req)
+      : globalAvailability7d;
+
+    const errorBudget = computeErrorBudget(
+      budgetInputs.length ? budgetInputs : apis.map((a) => ({ requests: a.requests, errors5xx: a.errors })),
+      daysWindow,
+      th.sloTarget * 100,
+    );
+
+    const connProbes = (probes?.list(connectionId) ?? []).filter((p) => p.enabled);
+    const probesSummary = {
+      total: connProbes.length,
+      ok: connProbes.filter((p) => p.lastOk === true).length,
+      failing: connProbes.filter((p) => p.lastOk === false).length,
+      list: connProbes.map((p) => ({
+        id: p.id,
+        apiId: p.apiId,
+        name: p.name,
+        lastCheckedAt: p.lastCheckedAt,
+        lastOk: p.lastOk,
+        lastStatus: p.lastStatus,
+        lastLatencyMs: p.lastLatencyMs,
+        lastError: isPublic ? null : p.lastError,
+      })),
+    };
+
     const anyDown = apis.some((a) => a.health === "down");
     const anyDegraded = apis.some((a) => a.health === "degraded");
     const activeGlobalMaintenance = mList.some((m) => m.active && m.apiId === null);
@@ -176,13 +385,43 @@ export async function metricsRoutes(
     return {
       connectionName: conn.name,
       generatedAt: new Date().toISOString(),
+      daysWindow,
       sloTarget: th.sloTarget,
       globalAvailability7d,
+      globalAvailabilityPeriod,
+      errorBudget,
+      probesSummary,
       overallStatus: anyDown ? "major_outage" : anyDegraded ? "degraded" : activeGlobalMaintenance ? "maintenance" : "operational",
       apis: apiDays,
       openIncidents,
       maintenances: mList,
     };
+  };
+
+  // Page Statut Métier / Mode Écran TV: état global + historique par jour (7/30/90 j) + SLO + sondes.
+  app.get("/api/c/:connectionId/status-page", { preHandler: heavyMetricsLimit }, async (req) => {
+    const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
+    const { days } = z.object({ days: z.coerce.number().int().refine((v) => v === 7 || v === 30 || v === 90).default(7) }).parse(req.query);
+    return buildStatusPage(connectionId, days as 7 | 30 | 90, false);
+  });
+
+  // Lien public partageable (sans authentification) vérifié par jeton SHA-256.
+  app.get("/api/public/status/:token", { preHandler: heavyMetricsLimit }, async (req) => {
+    const { token } = z.object({ token: z.string().min(16).max(128) }).parse(req.params);
+    const share = statusShares?.verify(token);
+    if (!share) throw new HttpError(404, "Lien de statut invalide ou expiré");
+    const page = await buildStatusPage(share.connectionId, 30, true);
+    return { shareLabel: share.label, ...page };
+  });
+
+  // Sondes synthétiques (lecture seule pour onglet Statut / API).
+  app.get("/api/c/:connectionId/probes", async (req) => {
+    const { connectionId } = z.object({ connectionId: connectionIdSchema }).parse(req.params);
+    if (!repo.get(connectionId)) throw new HttpError(404, "Connexion introuvable");
+    return (probes?.list(connectionId) ?? []).map((p) => ({
+      ...p,
+      recentResults: probes?.listResults(p.id, 20) ?? [],
+    }));
   });
 
   // Comparateur Avant / Après déploiement ou changement d'infrastructure.
@@ -293,13 +532,16 @@ export async function metricsRoutes(
 
     const stored = incidents.list(connectionId, 200);
     const allInc = stored.length || conn.kind !== "mock" ? stored : (svc.demoIncidents?.() ?? []);
-    const inc = allInc.find((i) => i.id === incidentId);
-    if (!inc) throw new HttpError(404, "Incident introuvable");
+    const found = allInc.find((i) => i.id === incidentId);
+    if (!found) throw new HttpError(404, "Incident introuvable");
+    const [inc] = enrichIncidents(connectionId, [found]);
+    const notes = incidents.listNotes(inc!.id);
 
-    const endMs = inc.resolvedAt ? Date.parse(inc.resolvedAt) : Date.now();
-    const startMs = Date.parse(inc.startedAt);
+    const endMs = inc!.resolvedAt ? Date.parse(inc!.resolvedAt) : Date.now();
+    const startMs = Date.parse(inc!.startedAt);
     const durationMinutes = Math.max(1, Math.round((endMs - startMs) / 60_000));
-    const isScope = inc.apiId === CONNECTION_SCOPE;
+    const mttaMinutes = inc!.acknowledgedAt ? Math.max(0, Math.round((Date.parse(inc!.acknowledgedAt) - startMs) / 60_000)) : null;
+    const isScope = inc!.apiId === CONNECTION_SCOPE;
 
     const [ops, chRes, reqs, backends] = await Promise.all([
       isScope ? Promise.resolve([]) : svc.operations(inc.apiId, "24h").catch(() => []),
@@ -338,16 +580,32 @@ export async function metricsRoutes(
 
     const fmtFr = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
     const lines: string[] = [
-      `# Post-Mortem Incident — ${isScope ? "Source de données" : inc.apiId}`,
+      `# Post-Mortem Incident — ${isScope ? "Source de données" : inc!.apiId}`,
       "",
       `- **Connexion** : ${conn.name}`,
-      `- **État** : ${inc.resolvedAt ? "Résolu" : "En cours"} (${inc.health === "down" ? "En panne" : "Dégradée"})`,
-      `- **Cause détectée** : ${reasonLabel(inc.reason)}`,
-      `- **Début** : ${fmtFr(inc.startedAt)}`,
-      `- **Fin** : ${inc.resolvedAt ? fmtFr(inc.resolvedAt) : "En attente de rétablissement"}`,
+      `- **État** : ${inc!.resolvedAt ? "Résolu" : "En cours"} (${inc!.health === "down" ? "En panne" : "Dégradée"})`,
+      `- **Cause détectée** : ${reasonLabel(inc!.reason)}`,
+      `- **Début** : ${fmtFr(inc!.startedAt)}`,
+      `- **Fin** : ${inc!.resolvedAt ? fmtFr(inc!.resolvedAt) : "En attente de rétablissement"}${inc!.resolvedBy ? ` (clôturé par ${inc!.resolvedBy})` : ""}`,
       `- **Durée** : ${durationMinutes} min`,
+      ...(inc!.acknowledgedAt
+        ? [`- **Prise en charge** : ${fmtFr(inc!.acknowledgedAt)} par ${inc!.acknowledgedBy ?? "—"} (MTTA : ${mttaMinutes} min)`]
+        : []),
+      ...(inc!.externalTicket
+        ? [
+            `- **Ticket Freshservice** : #${inc!.externalTicket.ticketId}${inc!.externalTicket.url ? ` (${inc!.externalTicket.url})` : ""}`,
+          ]
+        : []),
       "",
     ];
+
+    if (notes.length) {
+      lines.push("## Notes d'investigation");
+      for (const n of notes) {
+        lines.push(`- **${n.author}** (${fmtFr(n.createdAt)}) : ${n.content}`);
+      }
+      lines.push("");
+    }
 
     if (correlatedChanges.length) {
       lines.push("## Changements corrélés (1 h avant le début)");
@@ -388,6 +646,8 @@ export async function metricsRoutes(
     return {
       incident: inc,
       durationMinutes,
+      mttaMinutes,
+      notes,
       topOperations,
       correlatedChanges,
       topExceptions,
@@ -593,8 +853,18 @@ export async function metricsRoutes(
     if (!conn) throw new HttpError(404, "Connexion introuvable");
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
     const stored = incidents.list(connectionId, limit);
-    if (stored.length || conn.kind !== "mock") return stored;
+    if (stored.length || conn.kind !== "mock") return enrichIncidents(connectionId, stored);
     return registry.get(connectionId)?.demoIncidents?.().slice(0, limit) ?? [];
+  });
+
+  app.get("/api/c/:connectionId/incidents/:incidentId/notes", async (req) => {
+    const { connectionId, incidentId } = z
+      .object({ connectionId: connectionIdSchema, incidentId: z.string().max(100) })
+      .parse(req.params);
+    if (!repo.get(connectionId)) throw new HttpError(404, "Connexion introuvable");
+    const inc = incidents.get(incidentId);
+    if (inc && inc.connectionId !== connectionId) throw new HttpError(404, "Incident introuvable");
+    return inc ? incidents.listNotes(incidentId) : [];
   });
 
   // Déploiements, changements de configuration, échanges de slot, redémarrages, modifications d'API.

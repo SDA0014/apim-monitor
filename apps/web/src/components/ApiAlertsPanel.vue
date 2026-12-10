@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, reactive, ref, watch } from "vue";
 import { admin, adminToken, api } from "../lib/api";
 import { connectionId } from "../lib/connection";
-import type { Range, RuleEvalResult, RuleFamily, RuleMetric, RuleSeverity, WatchRule, WatchRuleInput } from "../types";
+import type { AlertSchedule, RuleEvalResult, RuleFamily, RuleMetric, RuleOperator, RuleSeverity, RuleWindow, WatchRule, WatchRuleInput } from "../types";
+import AlertScheduleConfig from "./AlertScheduleConfig.vue";
 import AllowedIpsConfig from "./AllowedIpsConfig.vue";
 import HttpCodesConfig from "./HttpCodesConfig.vue";
 import Icon from "./layout/Icon.vue";
@@ -59,6 +60,15 @@ const thForm = reactive({
   errorCodes: ["5xx"] as string[],
   ignoredCodes: [] as number[],
   allowedIps: [] as string[],
+  enableErrors: true,
+  enableLatency: true,
+  enableTrafficDrop: true,
+  enableSilence: true,
+  enableOperationErrors: true,
+  confirmChecks: null as number | null,
+  resolveChecks: null as number | null,
+  runbookUrl: "",
+  customMessage: "",
 });
 const thMsg = ref("");
 const thErr = ref("");
@@ -75,6 +85,15 @@ watch(
     thForm.errorCodes = [...(t.errorCodes ?? ["5xx"])];
     thForm.ignoredCodes = [...(t.ignoredCodes ?? [])];
     thForm.allowedIps = [...(t.allowedIps ?? [])];
+    thForm.enableErrors = t.enableErrors !== false;
+    thForm.enableLatency = t.enableLatency !== false;
+    thForm.enableTrafficDrop = t.enableTrafficDrop !== false;
+    thForm.enableSilence = t.enableSilence !== false;
+    thForm.enableOperationErrors = t.enableOperationErrors !== false;
+    thForm.confirmChecks = t.confirmChecks ?? null;
+    thForm.resolveChecks = t.resolveChecks ?? null;
+    thForm.runbookUrl = t.runbookUrl ?? "";
+    thForm.customMessage = t.customMessage ?? "";
   },
   { immediate: true },
 );
@@ -107,6 +126,15 @@ const saveThresholds = useMutation({
       errorCodes: thForm.errorCodes,
       ignoredCodes: thForm.ignoredCodes,
       allowedIps: thForm.allowedIps,
+      enableErrors: thForm.enableErrors,
+      enableLatency: thForm.enableLatency,
+      enableTrafficDrop: thForm.enableTrafficDrop,
+      enableSilence: thForm.enableSilence,
+      enableOperationErrors: thForm.enableOperationErrors,
+      confirmChecks: thForm.confirmChecks || null,
+      resolveChecks: thForm.resolveChecks || null,
+      runbookUrl: thForm.runbookUrl.trim() || null,
+      customMessage: thForm.customMessage.trim() || null,
     }),
   onSuccess: () => {
     thErr.value = "";
@@ -132,7 +160,7 @@ const resetThresholds = useMutation({
   },
 });
 
-// --- 2. Règles d'événements pour cette API ---
+// --- 2. Règles d'événements & Canaux pour cette API ---
 const rulesQ = useQuery({
   queryKey: ["rules", connectionId],
   queryFn: () => api.rules(connectionId.value),
@@ -142,11 +170,34 @@ const apiRules = computed(() =>
   (rulesQ.data.value?.rules ?? []).filter((r) => r.apiId === props.apiId || r.apiId === null),
 );
 
-const METRICS_BY_FAMILY: Record<RuleFamily, { value: RuleMetric; label: string; unit: string; placeholder: string; def: number }[]> = {
+const channelsQ = useQuery({
+  queryKey: ["channels-summary", connectionId],
+  queryFn: () => api.channels(connectionId.value),
+  enabled: hasConn,
+  retry: false,
+});
+const routedChannels = computed(() =>
+  (channelsQ.data.value ?? []).filter((c) => !c.apiFilter.length || c.apiFilter.includes(props.apiId)),
+);
+const channelMap = computed(() => new Map((channelsQ.data.value ?? []).map((c) => [c.id, c])));
+
+const OP_LABELS: Record<RuleOperator, string> = { gte: "≥", gt: ">", lte: "≤", lt: "<" };
+
+const METRICS_BY_FAMILY: Record<RuleFamily, { value: RuleMetric; label: string; unit: string; placeholder: string; def: number; defOp?: RuleOperator; step?: string }[]> = {
   apim: [
-    { value: "status_code", label: "Codes HTTP précis (401, 429, 5xx…)", unit: "occ.", placeholder: "401,403 ou 429 ou 5xx", def: 5 },
-    { value: "operation_errors", label: "Erreurs 5xx sur une route", unit: "err.", placeholder: "Nom de route (vide = toutes)", def: 3 },
+    { value: "status_code", label: "Codes HTTP précis (volume)", unit: "occ.", placeholder: "401,403 ou 429 ou 5xx", def: 5 },
+    { value: "status_code_rate", label: "Taux de codes HTTP (%)", unit: "%", placeholder: "429 ou 5xx", def: 2, step: "0.1" },
+    { value: "operation_errors", label: "Erreurs sur une route (volume)", unit: "err.", placeholder: "Nom de route (vide = toutes)", def: 3 },
+    { value: "operation_error_rate", label: "Taux d'erreur sur une route (%)", unit: "%", placeholder: "Nom de route (vide = toutes)", def: 5, step: "0.1" },
     { value: "operation_latency", label: "Latence p95 sur une route", unit: "ms", placeholder: "Nom de route (vide = toutes)", def: 800 },
+    { value: "api_error_rate", label: "Taux d'erreur global API (%)", unit: "%", placeholder: "(optionnel)", def: 2, step: "0.1" },
+    { value: "api_availability", label: "Disponibilité globale API (%)", unit: "%", placeholder: "(optionnel)", def: 99.5, defOp: "lt", step: "0.1" },
+    { value: "api_latency_p95", label: "Latence API p95 (ms)", unit: "ms", placeholder: "(optionnel)", def: 800 },
+    { value: "api_latency_p99", label: "Latence API p99 (ms)", unit: "ms", placeholder: "(optionnel)", def: 1500 },
+    { value: "api_requests", label: "Volume total de requêtes", unit: "req.", placeholder: "(optionnel)", def: 10, defOp: "lt" },
+    { value: "consumer_errors", label: "Erreurs par consommateur", unit: "err.", placeholder: "partner-erp (vide = tous)", def: 10 },
+    { value: "consumer_throttling", label: "Throttling 429 consommateur", unit: "429", placeholder: "partner-erp (vide = tous)", def: 10 },
+    { value: "consumer_auth_errors", label: "Erreurs Auth 401/403 consommateur", unit: "err.", placeholder: "mobile-ios (vide = tous)", def: 10 },
   ],
   backend: [
     { value: "exception_type", label: "Exception Application Insights", unit: "exc.", placeholder: "TimeoutException", def: 3 },
@@ -162,16 +213,24 @@ const METRICS_BY_FAMILY: Record<RuleFamily, { value: RuleMetric; label: string; 
 };
 
 const showRuleForm = ref(false);
+const editingRuleId = ref<string | null>(null);
 const ruleErr = ref("");
 const ruleForm = reactive({
   name: "",
   family: "apim" as RuleFamily,
   metric: "status_code" as RuleMetric,
   target: "401,403",
+  operator: "gte" as RuleOperator,
   threshold: 5,
-  windowRange: "1h" as Range,
+  windowRange: "15m" as RuleWindow,
   severity: "degraded" as RuleSeverity,
   notifyTeams: true,
+  channelIds: [] as string[],
+  confirmChecks: 1,
+  cooldownMinutes: 0,
+  schedule: null as AlertSchedule | null,
+  runbookUrl: "",
+  customMessage: "",
 });
 
 const metricMeta = computed(
@@ -182,12 +241,77 @@ function onFamilyChange() {
   const first = METRICS_BY_FAMILY[ruleForm.family][0]!;
   ruleForm.metric = first.value;
   ruleForm.threshold = first.def;
+  ruleForm.operator = first.defOp ?? "gte";
   ruleForm.target = "";
 }
 
-function applyQuickPreset(p: { name: string; family: RuleFamily; metric: RuleMetric; target: string; threshold: number; severity: RuleSeverity }) {
+function onMetricChange() {
+  ruleForm.threshold = metricMeta.value.def;
+  ruleForm.operator = metricMeta.value.defOp ?? "gte";
+}
+
+function openNewRuleForm() {
+  editingRuleId.value = null;
+  ruleErr.value = "";
+  Object.assign(ruleForm, {
+    name: "",
+    family: "apim" as RuleFamily,
+    metric: "status_code" as RuleMetric,
+    target: "401,403",
+    operator: "gte" as RuleOperator,
+    threshold: 5,
+    windowRange: "15m" as RuleWindow,
+    severity: "degraded" as RuleSeverity,
+    notifyTeams: true,
+    channelIds: [] as string[],
+    confirmChecks: 1,
+    cooldownMinutes: 0,
+    schedule: null,
+    runbookUrl: "",
+    customMessage: "",
+  });
   showRuleForm.value = true;
-  Object.assign(ruleForm, { ...p, windowRange: "1h" as Range, notifyTeams: true });
+}
+
+function startEditRule(r: WatchRule) {
+  editingRuleId.value = r.id;
+  ruleErr.value = "";
+  Object.assign(ruleForm, {
+    name: r.name,
+    family: r.family,
+    metric: r.metric,
+    target: r.target ?? "",
+    operator: r.operator ?? "gte",
+    threshold: r.threshold,
+    windowRange: r.windowRange,
+    severity: r.severity,
+    notifyTeams: r.notifyTeams,
+    channelIds: [...(r.channelIds ?? [])],
+    confirmChecks: r.confirmChecks ?? 1,
+    cooldownMinutes: r.cooldownMinutes ?? 0,
+    schedule: r.schedule ? { ...r.schedule, days: [...r.schedule.days] } : null,
+    runbookUrl: r.runbookUrl ?? "",
+    customMessage: r.customMessage ?? "",
+  });
+  showRuleForm.value = true;
+}
+
+function applyQuickPreset(p: { name: string; family: RuleFamily; metric: RuleMetric; target: string; operator?: RuleOperator; threshold: number; windowRange?: RuleWindow; severity: RuleSeverity }) {
+  editingRuleId.value = null;
+  ruleErr.value = "";
+  showRuleForm.value = true;
+  Object.assign(ruleForm, {
+    ...p,
+    operator: p.operator ?? "gte",
+    windowRange: p.windowRange ?? ("15m" as RuleWindow),
+    notifyTeams: true,
+    channelIds: [] as string[],
+    confirmChecks: 1,
+    cooldownMinutes: 0,
+    schedule: null,
+    runbookUrl: "",
+    customMessage: "",
+  });
 }
 
 const testResults = ref<Record<string, RuleEvalResult | "running">>({});
@@ -206,7 +330,7 @@ async function runRuleTest(id: string) {
   invalidateRules();
 }
 
-const createRule = useMutation({
+const saveRule = useMutation({
   mutationFn: () => {
     const payload: WatchRuleInput = {
       name: ruleForm.name.trim(),
@@ -214,17 +338,27 @@ const createRule = useMutation({
       metric: ruleForm.metric,
       target: ruleForm.target.trim() || null,
       apiId: props.apiId,
+      operator: ruleForm.operator,
       threshold: Number(ruleForm.threshold),
       windowRange: ruleForm.windowRange,
       severity: ruleForm.severity,
       notifyTeams: ruleForm.notifyTeams,
+      channelIds: ruleForm.channelIds,
+      confirmChecks: Math.max(1, Number(ruleForm.confirmChecks) || 1),
+      cooldownMinutes: Math.max(0, Number(ruleForm.cooldownMinutes) || 0),
+      schedule: ruleForm.schedule?.enabled ? ruleForm.schedule : null,
+      runbookUrl: ruleForm.runbookUrl.trim() || null,
+      customMessage: ruleForm.customMessage.trim() || null,
       enabled: true,
     };
-    return admin.createRule(connectionId.value, payload);
+    return editingRuleId.value
+      ? admin.updateRule(editingRuleId.value, payload)
+      : admin.createRule(connectionId.value, payload);
   },
   onSuccess: async (saved) => {
     ruleErr.value = "";
     showRuleForm.value = false;
+    editingRuleId.value = null;
     ruleForm.name = "";
     invalidateRules();
     await runRuleTest(saved.id);
@@ -240,10 +374,17 @@ const toggleRule = useMutation({
       metric: r.metric,
       target: r.target,
       apiId: r.apiId,
+      operator: r.operator ?? "gte",
       threshold: r.threshold,
       windowRange: r.windowRange,
       severity: r.severity,
       notifyTeams: r.notifyTeams,
+      channelIds: r.channelIds ?? [],
+      confirmChecks: r.confirmChecks ?? 1,
+      cooldownMinutes: r.cooldownMinutes ?? 0,
+      schedule: r.schedule ?? null,
+      runbookUrl: r.runbookUrl ?? null,
+      customMessage: r.customMessage ?? null,
       enabled: !r.enabled,
     }),
   onSuccess: invalidateRules,
@@ -323,7 +464,7 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
             <span class="rounded-full px-2 py-0.5 text-[11px] font-medium" :class="scopeLabel.cls">{{ scopeLabel.text }}</span>
           </div>
           <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Définit quand <code class="font-mono">{{ apiId }}</code> passe en « Dégradée » ou « En panne » (et déclenche une alerte Teams/Slack).
+            Définit quand <code class="font-mono">{{ apiId }}</code> passe en « Dégradée » ou « En panne » (et déclenche une alerte sur vos canaux).
           </p>
         </div>
       </div>
@@ -360,6 +501,37 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
 
         <AllowedIpsConfig v-model:allowed-ips="thForm.allowedIps" :disabled="!canEdit" />
 
+        <div class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/40">
+          <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Critères actifs, anti-bruit &amp; contexte Runbook</div>
+          <div class="flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-700 dark:text-slate-300">
+            <label class="flex items-center gap-1.5"><input v-model="thForm.enableErrors" :disabled="!canEdit" type="checkbox" /> Taux d'erreurs HTTP</label>
+            <label class="flex items-center gap-1.5"><input v-model="thForm.enableLatency" :disabled="!canEdit" type="checkbox" /> Latence p95</label>
+            <label class="flex items-center gap-1.5"><input v-model="thForm.enableTrafficDrop" :disabled="!canEdit" type="checkbox" /> Chute de trafic vs veille</label>
+            <label class="flex items-center gap-1.5"><input v-model="thForm.enableSilence" :disabled="!canEdit" type="checkbox" /> Silence total (0 req.)</label>
+            <label class="flex items-center gap-1.5"><input v-model="thForm.enableOperationErrors" :disabled="!canEdit" type="checkbox" /> Route isolée en erreur</label>
+          </div>
+
+          <div class="grid gap-3 sm:grid-cols-4">
+            <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Vérifs avant incident
+              <input v-model.number="thForm.confirmChecks" :disabled="!canEdit" type="number" min="1" max="20" placeholder="Défaut serveur" :class="field" />
+            </label>
+            <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Vérifs avant rétablissement
+              <input v-model.number="thForm.resolveChecks" :disabled="!canEdit" type="number" min="1" max="20" placeholder="Défaut serveur" :class="field" />
+            </label>
+            <label class="block text-xs font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
+              Lien Runbook
+              <input v-model="thForm.runbookUrl" :disabled="!canEdit" type="url" maxlength="512" placeholder="https://wiki.exemple.fr/runbooks/..." class="input-surface mt-1 w-full px-3 py-1.5 text-xs" />
+            </label>
+          </div>
+
+          <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Consigne / Message personnalisé
+            <input v-model="thForm.customMessage" :disabled="!canEdit" maxlength="300" placeholder="Ex : Vérifier la Function App ou contacter l'astreinte." class="input-surface mt-1 w-full px-3 py-1.5 text-xs" />
+          </label>
+        </div>
+
         <p v-if="thErr" class="rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ thErr }}</p>
         <p v-if="thMsg" class="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">{{ thMsg }}</p>
 
@@ -384,6 +556,42 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
       </form>
     </section>
 
+    <!-- Bloc 1b: Canaux notifiés pour cette API -->
+    <section class="card-surface p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-sm font-semibold text-slate-900 dark:text-white">Canaux notifiés pour {{ apiId }}</h2>
+          <p class="text-xs text-slate-500 dark:text-slate-400">
+            Canaux actifs routés sur cette connexion et cette API (E-mail, Teams, Slack, Discord, PagerDuty, Webhook).
+          </p>
+        </div>
+        <RouterLink
+          to="/admin?tab=channels"
+          class="text-xs font-medium text-sky-600 hover:underline dark:text-sky-400"
+        >
+          Gérer les canaux →
+        </RouterLink>
+      </div>
+      <ul v-if="routedChannels.length" class="mt-3 flex flex-wrap gap-2">
+        <li
+          v-for="ch in routedChannels"
+          :key="ch.id"
+          class="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-800 dark:bg-slate-950/50"
+        >
+          <strong class="text-slate-800 dark:text-slate-200">{{ ch.name }}</strong>
+          <span class="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+            {{ ch.kind }}
+          </span>
+          <span class="text-[11px] text-slate-500 dark:text-slate-400">
+            · {{ ch.minSeverity === "down" ? "panne" : "tout" }}
+          </span>
+        </li>
+      </ul>
+      <p v-else class="mt-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+        Aucun canal actif ne couvre actuellement cette API. Ajoutez ou ajustez un canal dans Administration → Canaux.
+      </p>
+    </section>
+
     <!-- Bloc 2: Règles d'événements ciblées sur cette API -->
     <section class="card-surface space-y-4 p-5">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -397,7 +605,7 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
           v-if="canEdit && !showRuleForm"
           type="button"
           class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
-          @click="showRuleForm = true"
+          @click="openNewRuleForm"
         >
           + Ajouter une règle
         </button>
@@ -408,11 +616,12 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
         <span class="text-slate-500 dark:text-slate-400">Modèles rapides :</span>
         <button
           v-for="p in [
-            { name: `Pic 401/403 · ${apiId}`, family: 'apim', metric: 'status_code', target: '401,403', threshold: 5, severity: 'degraded' },
-            { name: `Throttling 429 · ${apiId}`, family: 'apim', metric: 'status_code', target: '429', threshold: 10, severity: 'degraded' },
-            { name: `Latence route > 800 ms · ${apiId}`, family: 'apim', metric: 'operation_latency', target: operations[0]?.replace(/^\w+\s+/, '') ?? '', threshold: 800, severity: 'degraded' },
-            { name: `Exception backend · ${apiId}`, family: 'backend', metric: 'exception_type', target: '', threshold: 3, severity: 'down' },
-            { name: `Échec dépendance · ${apiId}`, family: 'backend', metric: 'dependency_failures', target: '', threshold: 1, severity: 'down' },
+            { name: `Dispo < 99,5 % · ${apiId}`, family: 'apim', metric: 'api_availability', target: '', operator: 'lt', threshold: 99.5, windowRange: '15m', severity: 'down' },
+            { name: `Taux 429 > 2 % · ${apiId}`, family: 'apim', metric: 'status_code_rate', target: '429', operator: 'gt', threshold: 2, windowRange: '15m', severity: 'degraded' },
+            { name: `Pic 401/403 · ${apiId}`, family: 'apim', metric: 'status_code', target: '401,403', operator: 'gte', threshold: 5, windowRange: '1h', severity: 'degraded' },
+            { name: `Latence route > 800 ms · ${apiId}`, family: 'apim', metric: 'operation_latency', target: operations[0]?.replace(/^\w+\s+/, '') ?? '', operator: 'gte', threshold: 800, windowRange: '15m', severity: 'degraded' },
+            { name: `Exception backend · ${apiId}`, family: 'backend', metric: 'exception_type', target: '', operator: 'gte', threshold: 3, windowRange: '15m', severity: 'down' },
+            { name: `Échec dépendance · ${apiId}`, family: 'backend', metric: 'dependency_failures', target: '', operator: 'gte', threshold: 1, windowRange: '15m', severity: 'down' },
           ] as const"
           :key="p.name"
           type="button"
@@ -423,7 +632,7 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
         </button>
       </div>
 
-      <form v-if="showRuleForm && canEdit" class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50" @submit.prevent="createRule.mutate()">
+      <form v-if="showRuleForm && canEdit" class="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/50" @submit.prevent="saveRule.mutate()">
         <div class="grid gap-3 sm:grid-cols-3">
           <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
             Nom de la règle
@@ -439,13 +648,13 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
           </label>
           <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
             Condition
-            <select v-model="ruleForm.metric" class="input-surface mt-1 w-full px-2.5 py-1.5 text-xs" @change="ruleForm.threshold = metricMeta.def">
+            <select v-model="ruleForm.metric" class="input-surface mt-1 w-full px-2.5 py-1.5 text-xs" @change="onMetricChange">
               <option v-for="m in METRICS_BY_FAMILY[ruleForm.family]" :key="m.value" :value="m.value">{{ m.label }}</option>
             </select>
           </label>
         </div>
 
-        <div class="grid gap-3 sm:grid-cols-4">
+        <div class="grid gap-3 sm:grid-cols-6">
           <div class="sm:col-span-2">
             <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Cible / Route / Code
@@ -456,12 +665,23 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
             </label>
           </div>
           <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
-            Seuil ({{ metricMeta.unit }})
-            <input v-model.number="ruleForm.threshold" type="number" min="0" required class="input-surface mt-1 w-full px-2.5 py-1.5 font-mono text-xs" />
+            Opérateur
+            <select v-model="ruleForm.operator" class="input-surface mt-1 w-full px-2 py-1.5 font-mono text-xs">
+              <option value="gte">≥</option>
+              <option value="gt">&gt;</option>
+              <option value="lte">≤</option>
+              <option value="lt">&lt;</option>
+            </select>
           </label>
           <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Seuil ({{ metricMeta.unit }})
+            <input v-model.number="ruleForm.threshold" type="number" min="0" :step="metricMeta.step ?? '1'" required class="input-surface mt-1 w-full px-2.5 py-1.5 font-mono text-xs" />
+          </label>
+          <label class="block text-xs font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
             Fenêtre
             <select v-model="ruleForm.windowRange" class="input-surface mt-1 w-full px-2.5 py-1.5 text-xs">
+              <option value="5m">5 min (réactif)</option>
+              <option value="15m">15 min (réactif)</option>
               <option value="1h">1 heure</option>
               <option value="6h">6 heures</option>
               <option value="24h">24 heures</option>
@@ -469,6 +689,28 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
             </select>
           </label>
         </div>
+
+        <div class="grid gap-3 sm:grid-cols-4">
+          <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Confirmations
+            <input v-model.number="ruleForm.confirmChecks" type="number" min="1" max="10" class="input-surface mt-1 w-full px-2.5 py-1.5 font-mono text-xs" />
+          </label>
+          <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+            Cooldown (min)
+            <input v-model.number="ruleForm.cooldownMinutes" type="number" min="0" max="1440" class="input-surface mt-1 w-full px-2.5 py-1.5 font-mono text-xs" />
+          </label>
+          <label class="block text-xs font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
+            Lien Runbook (optionnel)
+            <input v-model="ruleForm.runbookUrl" type="url" maxlength="512" placeholder="https://wiki.exemple.fr/runbooks/..." class="input-surface mt-1 w-full px-2.5 py-1.5 text-xs" />
+          </label>
+        </div>
+
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Consigne / Message personnalisé (optionnel)
+          <input v-model="ruleForm.customMessage" maxlength="300" placeholder="Ex : Vérifier les quotas ou redémarrer la Function App." class="input-surface mt-1 w-full px-2.5 py-1.5 text-xs" />
+        </label>
+
+        <AlertScheduleConfig v-model="ruleForm.schedule" />
 
         <div class="flex flex-wrap items-center gap-4 text-xs">
           <label class="flex items-center gap-1.5 font-medium">
@@ -480,16 +722,33 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
             </select>
           </label>
           <label class="flex items-center gap-1.5">
-            <input v-model="ruleForm.notifyTeams" type="checkbox" /> Notifier (Teams / Slack / Webhook)
+            <input v-model="ruleForm.notifyTeams" type="checkbox" /> Notifier (déclenchement &amp; rétablissement)
           </label>
         </div>
 
+        <fieldset v-if="ruleForm.notifyTeams && (channelsQ.data.value?.length ?? 0) > 0" class="rounded-lg border border-slate-200 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-900/40">
+          <legend class="px-1 text-[11px] font-medium text-slate-600 dark:text-slate-300">
+            Canaux ciblés <span class="font-normal text-slate-400">(aucun = routage auto)</span>
+          </legend>
+          <div class="mt-1 flex flex-wrap gap-1.5">
+            <label
+              v-for="ch in channelsQ.data.value"
+              :key="ch.id"
+              class="flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] dark:border-slate-700"
+            >
+              <input v-model="ruleForm.channelIds" type="checkbox" :value="ch.id" />
+              <span>{{ ch.name }}</span>
+              <span class="text-[10px] uppercase text-slate-400">{{ ch.kind }}</span>
+            </label>
+          </div>
+        </fieldset>
+
         <p v-if="ruleErr" class="rounded bg-red-50 px-3 py-1.5 text-xs text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ ruleErr }}</p>
         <div class="flex gap-2">
-          <button type="submit" :disabled="createRule.isPending.value" class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500">
-            Enregistrer et tester
+          <button type="submit" :disabled="saveRule.isPending.value" class="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500">
+            {{ editingRuleId ? "Mettre à jour et tester" : "Enregistrer et tester" }}
           </button>
-          <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="showRuleForm = false">
+          <button type="button" class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs dark:border-slate-700" @click="((showRuleForm = false), (editingRuleId = null))">
             Annuler
           </button>
         </div>
@@ -534,6 +793,14 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
               <button
                 v-if="r.apiId === apiId"
                 type="button"
+                class="rounded border border-slate-300 px-2 py-1 hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                @click="startEditRule(r)"
+              >
+                Modifier
+              </button>
+              <button
+                v-if="r.apiId === apiId"
+                type="button"
                 class="rounded border border-red-300 px-2 py-1 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-400"
                 @click="removeRule.mutate(r.id)"
               >
@@ -545,7 +812,16 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
           <div class="mt-1 text-slate-500 dark:text-slate-400">
             <code>{{ r.metric }}</code>
             <template v-if="r.target"> · cible <code>{{ r.target }}</code></template>
-            · seuil <strong>{{ r.threshold }}</strong> sur {{ r.windowRange }}
+            · {{ OP_LABELS[r.operator ?? "gte"] }} <strong>{{ r.threshold }}</strong> sur {{ r.windowRange }}
+            <template v-if="r.confirmChecks > 1"> · {{ r.confirmChecks }}× confirm.</template>
+            <template v-if="r.cooldownMinutes > 0"> · cooldown {{ r.cooldownMinutes }}m</template>
+            <template v-if="r.schedule?.enabled"> · plage {{ r.schedule.startTime }}–{{ r.schedule.endTime }}</template>
+            <template v-if="r.channelIds?.length">
+              · canaux : {{ r.channelIds.map((cid) => channelMap.get(cid)?.name ?? cid).join(", ") }}
+            </template>
+            <template v-if="r.runbookUrl">
+              · <a :href="r.runbookUrl" target="_blank" rel="noopener noreferrer" class="text-sky-600 hover:underline dark:text-sky-400">Runbook</a>
+            </template>
             <template v-if="r.lastEval"> · {{ r.lastEval.summary }}</template>
           </div>
           <div

@@ -24,6 +24,15 @@ export type HealthThresholds = {
   errorCodes?: string[]; // codes comptés en erreur (défaut ["5xx"])
   ignoredCodes?: number[]; // codes ignorés dans les erreurs/SLO (ex. [404])
   allowedIps?: string[]; // adresses IP / CIDR autorisées à superviser (vide = toutes)
+  enableErrors?: boolean; // activer détection taux d'erreur global (défaut true)
+  enableLatency?: boolean; // activer détection latence p95 (défaut true)
+  enableTrafficDrop?: boolean; // activer détection chute de trafic vs veille (défaut true)
+  enableSilence?: boolean; // activer détection silence total (défaut true)
+  enableOperationErrors?: boolean; // activer détection route isolée en erreur (défaut true)
+  confirmChecks?: number | null; // vérifications mauvaises avant incident (null = valeur serveur)
+  resolveChecks?: number | null; // vérifications OK avant rétablissement (null = valeur serveur)
+  runbookUrl?: string | null; // lien vers procédure / runbook injecté dans les alertes
+  customMessage?: string | null; // contexte métier / consigne injecté dans les alertes
 };
 
 export const DEFAULT_THRESHOLDS: Required<HealthThresholds> = {
@@ -35,6 +44,15 @@ export const DEFAULT_THRESHOLDS: Required<HealthThresholds> = {
   errorCodes: ["5xx"],
   ignoredCodes: [],
   allowedIps: [],
+  enableErrors: true,
+  enableLatency: true,
+  enableTrafficDrop: true,
+  enableSilence: true,
+  enableOperationErrors: true,
+  confirmChecks: null,
+  resolveChecks: null,
+  runbookUrl: null,
+  customMessage: null,
 };
 
 export type HealthInput = {
@@ -77,21 +95,21 @@ function detectFailingOperations(
 // Le silence et la chute de trafic comptent aussi: une API injoignable ne produit aucune erreur 5xx.
 export function computeHealth(s: HealthInput, t: HealthThresholds = DEFAULT_THRESHOLDS): HealthResult {
   const hasBaseline = (s.baselineRequests ?? 0) >= MIN_BASELINE_REQUESTS;
-  const failingOperations = detectFailingOperations(s.operations, t);
+  const failingOperations = t.enableOperationErrors !== false ? detectFailingOperations(s.operations, t) : [];
   const attach = (health: Health, reason: HealthReason | null): HealthResult =>
     failingOperations.length ? { health, reason, failingOperations } : { health, reason };
 
   if (s.requests === 0) {
-    return hasBaseline ? attach("down", "silence") : attach("unknown", null);
+    return t.enableSilence !== false && hasBaseline ? attach("down", "silence") : attach("unknown", null);
   }
 
-  if (s.requests >= MIN_REQUESTS_FOR_ERRORS) {
+  if (t.enableErrors !== false && s.requests >= MIN_REQUESTS_FOR_ERRORS) {
     const errorRate = s.errors / s.requests;
     if (errorRate >= t.downErrorRate) return attach("down", "errors");
     if (errorRate >= t.degradedErrorRate) return attach("degraded", "errors");
   }
-  if (s.p95Ms >= t.degradedP95Ms) return attach("degraded", "latency");
-  if (hasBaseline && s.requests < s.baselineRequests! * t.trafficDropRatio) {
+  if (t.enableLatency !== false && s.p95Ms >= t.degradedP95Ms) return attach("degraded", "latency");
+  if (t.enableTrafficDrop !== false && hasBaseline && s.requests < s.baselineRequests! * t.trafficDropRatio) {
     return attach("degraded", "traffic_drop");
   }
   if (failingOperations.length > 0) {

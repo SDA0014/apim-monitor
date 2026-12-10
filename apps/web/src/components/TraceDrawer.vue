@@ -23,14 +23,57 @@ const q = useQuery({
   retry: false,
 });
 
-const copied = ref(false);
-watch(() => props.correlationId, () => (copied.value = false));
+const copied = ref<"id" | "md" | "kql" | null>(null);
+watch(() => props.correlationId, () => (copied.value = null));
+
+async function copyText(kind: "id" | "md" | "kql", text: string) {
+  await navigator.clipboard?.writeText(text);
+  copied.value = kind;
+  setTimeout(() => {
+    if (copied.value === kind) copied.value = null;
+  }, 1800);
+}
 
 async function copyId() {
   if (!props.correlationId) return;
-  await navigator.clipboard?.writeText(props.correlationId);
-  copied.value = true;
-  setTimeout(() => (copied.value = false), 1500);
+  await copyText("id", props.correlationId);
+}
+
+function fmtBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return "—";
+  if (bytes < 1024) return `${bytes} o`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} Ko`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} Mo`;
+}
+
+async function copyMarkdown() {
+  const req = q.data.value?.request;
+  if (!req) return;
+  const excs = q.data.value?.exceptions ?? [];
+  const lines = [
+    `### Trace APIM \`${req.correlationId}\``,
+    `- **Date** : ${fmtTime(req.time)}`,
+    `- **API / Opération** : \`${req.apiId}\` · \`${req.operation}\``,
+    `- **Code APIM / Backend** : HTTP ${req.responseCode}${req.backendResponseCode !== null ? ` → ${req.backendResponseCode}` : ""}`,
+    `- **Latence** : ${req.totalTimeMs} ms (Gateway ${req.gatewayTimeMs} ms · Backend ${req.backendTimeMs} ms)`,
+    ...(req.subscription ? [`- **Consommateur APIM** : ${req.subscription}${req.product ? ` (${req.product})` : ""}`] : []),
+    ...(req.callerIp ? [`- **IP appelant** : \`${req.callerIp}\``] : []),
+    ...(req.errorReason || req.errorMessage ? [`- **Erreur (${req.errorSource ?? "Passerelle"})** : ${req.errorReason ?? ""} ${req.errorMessage ?? ""}`.trim()] : []),
+    ...(excs.length ? ["", "**Exceptions backend** :", ...excs.map((e) => `- \`${e.type}\` (${e.app}${e.where ? ` · ${e.where}` : ""})`)] : []),
+  ];
+  await copyText("md", lines.join("\n"));
+}
+
+async function copyKql() {
+  const corr = q.data.value?.request?.correlationId ?? props.correlationId;
+  if (!corr) return;
+  const kql = [
+    "ApiManagementGatewayLogs",
+    `| where CorrelationId == "${corr}"`,
+    "| project TimeGenerated, ApiId, OperationId, Method, ResponseCode, BackendResponseCode, TotalTime, BackendTime, CallerIpAddress, ApimSubscriptionId, ProductId, LastErrorSource, LastErrorReason, LastErrorMessage",
+    "| order by TimeGenerated desc",
+  ].join("\n");
+  await copyText("kql", kql);
 }
 
 const spanColor = (source: "apim" | "function_app" | "dependency", ok: boolean) => {
@@ -90,14 +133,36 @@ const codeBadge = (code: number) =>
         >
           IP {{ q.data.value.request.callerIp }}
         </span>
-        <div class="ml-auto flex items-center gap-2">
+        <span
+          v-if="q.data.value.request.subscription"
+          class="rounded-md bg-indigo-50 px-2 py-0.5 font-mono text-xs text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+        >
+          {{ q.data.value.request.subscription }}<template v-if="q.data.value.request.product"> · {{ q.data.value.request.product }}</template>
+        </span>
+        <div class="ml-auto flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             @click="copyId"
           >
-            <Icon :name="copied ? 'check' : 'copy'" class="h-3 w-3" />
-            {{ copied ? "Copié" : "Copier ID" }}
+            <Icon :name="copied === 'id' ? 'check' : 'copy'" class="h-3 w-3" />
+            {{ copied === "id" ? "Copié" : "ID" }}
+          </button>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            @click="copyMarkdown"
+          >
+            <Icon :name="copied === 'md' ? 'check' : 'copy'" class="h-3 w-3" />
+            {{ copied === "md" ? "Markdown copié" : "Copier Markdown" }}
+          </button>
+          <button
+            type="button"
+            class="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            @click="copyKql"
+          >
+            <Icon :name="copied === 'kql' ? 'check' : 'terminal'" class="h-3 w-3" />
+            {{ copied === "kql" ? "KQL copié" : "Copier KQL" }}
           </button>
           <span class="text-xs tabular-nums text-slate-500 dark:text-slate-400">
             {{ fmtTime(q.data.value.request.time) }}
@@ -105,7 +170,7 @@ const codeBadge = (code: number) =>
         </div>
       </div>
 
-      <div class="grid grid-cols-3 gap-3">
+      <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
           <div class="text-xs text-slate-500 dark:text-slate-400">Durée totale</div>
           <div class="mt-0.5 text-lg font-semibold tabular-nums">{{ q.data.value.request.totalTimeMs }} ms</div>
@@ -117,6 +182,12 @@ const codeBadge = (code: number) =>
         <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
           <div class="text-xs text-slate-500 dark:text-slate-400">Backend</div>
           <div class="mt-0.5 text-lg font-semibold tabular-nums text-sky-600 dark:text-sky-400">{{ q.data.value.request.backendTimeMs }} ms</div>
+        </div>
+        <div class="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+          <div class="text-xs text-slate-500 dark:text-slate-400">Payloads req / rép</div>
+          <div class="mt-1 font-mono text-xs font-semibold tabular-nums text-slate-700 dark:text-slate-200">
+            {{ fmtBytes(q.data.value.request.requestSize) }} / {{ fmtBytes(q.data.value.request.responseSize) }}
+          </div>
         </div>
       </div>
 

@@ -6,9 +6,13 @@ import type { IncidentHealth, IncidentRepo } from "./incidents.js";
 import { CONNECTION_SCOPE } from "./incidents.js";
 import type { MaintenanceRepo } from "./maintenances.js";
 import type { NotifyEvent, Notifier } from "./notify.js";
+import { runSyntheticProbe, type SyntheticProbeRepo } from "./probes.js";
+import type { RollupRepo } from "./rollups.js";
 import { evaluateRule } from "./ruleEngine.js";
 import type { WatchRuleRepo } from "./rules.js";
-import type { ChangeEvent, Health, HealthReason, MetricsService } from "./types.js";
+import { isWithinSchedule } from "./schedule.js";
+import type { ThresholdRepo } from "./thresholds.js";
+import type { ChangeEvent, Health, HealthReason, MetricsService, RuleWindow } from "./types.js";
 
 export type MonitorConfig = {
   confirmChecks: number; // vérifications consécutives "mauvaises" avant d'ouvrir un incident
@@ -19,12 +23,14 @@ export type MonitorConfig = {
 };
 
 export type Track = { bad: number; ok: number };
-export type Observation = { health: Health; reason: HealthReason | "source_unreachable" | null };
+export type Observation = { health: Health; reason: HealthReason | "source_unreachable" | "probe_failed" | null };
 export type Decision =
   | { kind: "none" }
   | { kind: "open"; health: IncidentHealth; reason: string | null }
   | { kind: "escalate"; health: IncidentHealth; reason: string | null }
   | { kind: "resolve" };
+
+const FAST_WINDOWS = new Set<RuleWindow>(["5m", "15m"]);
 
 // Logique de décision pure (testée sans base ni réseau). L'anti-bruit évite qu'un pic d'une minute
 // réveille quelqu'un, et qu'un incident se ferme puis se rouvre à chaque oscillation.
@@ -68,8 +74,12 @@ export type MonitorDeps = {
   notifier: Notifier;
   changesSeen: ChangeSeenRepo;
   functionApps: FunctionAppRepo;
+  thresholds?: ThresholdRepo;
   rules?: WatchRuleRepo;
   maintenances?: MaintenanceRepo;
+  probes?: SyntheticProbeRepo;
+  rollups?: RollupRepo;
+  probeFetchImpl?: typeof fetch;
   cfg: MonitorConfig;
   log: Logger;
 };
@@ -77,9 +87,12 @@ export type MonitorDeps = {
 export class Monitor {
   private tracks = new Map<string, Track>();
   private sourceFailures = new Map<string, number>();
+  private ruleTracks = new Map<string, number>();
+  private ruleAlerted = new Map<string, boolean>();
   private timer?: NodeJS.Timeout;
   private running = false;
   private lastChangesCheck = 0;
+  private lastRollupSync = 0;
   private baselined = new Set<string>();
 
   constructor(private deps: MonitorDeps) {}
@@ -107,17 +120,63 @@ export class Monitor {
       // sans notifier, sinon il resterait "ouvert" indéfiniment.
       for (const inc of incidents.listOpen()) if (!ids.has(inc.connectionId)) incidents.resolve(inc.id);
 
+      await Promise.all(monitored.map((c) => this.checkProbes(c)));
       await Promise.all(monitored.map((c) => this.checkConnection(c)));
+      await Promise.all(monitored.map((c) => this.checkRules(c, "fast")));
 
       if (Date.now() - this.lastChangesCheck >= cfg.changesCheckMs) {
         this.lastChangesCheck = Date.now();
         await Promise.all(monitored.map((c) => this.checkChanges(c)));
-        await Promise.all(monitored.map((c) => this.checkRules(c)));
+        await Promise.all(monitored.map((c) => this.checkRules(c, "slow")));
+      }
+
+      if (this.deps.rollups && Date.now() - this.lastRollupSync >= 3_600_000) {
+        this.lastRollupSync = Date.now();
+        await Promise.all(monitored.map((c) => this.syncRollups(c)));
+        this.deps.rollups.pruneOlderThan(120);
       }
     } catch (e) {
       this.deps.log.error({ err: e }, "Erreur inattendue de la surveillance");
     } finally {
       this.running = false;
+    }
+  }
+
+  private async checkProbes(conn: ConnectionDto) {
+    if (!this.deps.probes) return;
+    const due = this.deps.probes.listDue().filter((p) => p.connectionId === conn.id);
+    if (!due.length) return;
+    for (const probe of due) {
+      try {
+        const headers = this.deps.probes.getDecryptedHeaders(probe.id);
+        const result = await runSyntheticProbe(probe, headers, {
+          fetchImpl: this.deps.probeFetchImpl,
+        });
+        this.deps.probes.recordResult(probe.id, result);
+      } catch (e) {
+        this.deps.log.warn({ connectionId: conn.id, probeId: probe.id, err: e }, "Exécution sonde synthétique en échec");
+      }
+    }
+  }
+
+  private async syncRollups(conn: ConnectionDto) {
+    if (!this.deps.rollups) return;
+    const svc = this.deps.registry.get(conn.id);
+    if (!svc) return;
+    try {
+      const apis = await svc.overview("24h");
+      const today = new Date().toISOString().slice(0, 10);
+      for (const api of apis) {
+        this.deps.rollups.upsertDay(conn.id, api.apiId, today, {
+          requests: api.requests,
+          errors5xx: api.errors,
+          errors4xx: api.errors4xx,
+          p95Ms: api.p95Ms,
+          worstHealth: api.health,
+        });
+      }
+    } catch (e) {
+      this.deps.log.warn({ connectionId: conn.id, err: e }, "Synchronisation des agrégats journaliers en échec");
     }
   }
 
@@ -133,7 +192,36 @@ export class Monitor {
     }
     this.sourceFailures.delete(conn.id);
     await this.observe(conn, CONNECTION_SCOPE, { health: "ok", reason: null });
-    for (const api of overview) await this.observe(conn, api.apiId, { health: api.health, reason: api.healthReason });
+
+    const connProbes = this.deps.probes?.list(conn.id).filter((p) => p.enabled) ?? [];
+    const probeByApi = new Map<string, { anyFail: boolean; anyPass: boolean }>();
+    for (const p of connProbes) {
+      if (p.lastOk === null) continue;
+      const entry = probeByApi.get(p.apiId) ?? { anyFail: false, anyPass: false };
+      if (p.lastOk) entry.anyPass = true;
+      else entry.anyFail = true;
+      probeByApi.set(p.apiId, entry);
+    }
+
+    const observedApis = new Set<string>();
+    for (const api of overview) {
+      observedApis.add(api.apiId);
+      const pState = probeByApi.get(api.apiId);
+      if ((api.health === "ok" || api.health === "unknown") && pState?.anyFail) {
+        await this.observe(conn, api.apiId, { health: "down", reason: "probe_failed" });
+      } else {
+        await this.observe(conn, api.apiId, { health: api.health, reason: api.healthReason });
+      }
+    }
+
+    for (const [apiId, pState] of probeByApi) {
+      if (observedApis.has(apiId)) continue;
+      if (pState.anyFail) {
+        await this.observe(conn, apiId, { health: "down", reason: "probe_failed" });
+      } else if (pState.anyPass) {
+        await this.observe(conn, apiId, { health: "ok", reason: null });
+      }
+    }
   }
 
   // Si la surveillance n'arrive plus à lire la source, elle est aveugle: c'est un incident en soi
@@ -148,16 +236,26 @@ export class Monitor {
     }
   }
 
-  private async observe(conn: ConnectionDto, apiId: string, obs: Observation, confirmChecks?: number) {
-    const { incidents, maintenances } = this.deps;
+  private async observe(conn: ConnectionDto, apiId: string, obs: Observation, confirmChecksOverride?: number) {
+    const { incidents, maintenances, thresholds } = this.deps;
     const inMaintenance = apiId !== CONNECTION_SCOPE && Boolean(maintenances?.activeFor(conn.id, apiId));
-    const cfg = { ...this.deps.cfg, confirmChecks: confirmChecks ?? this.deps.cfg.confirmChecks };
+    const th = apiId !== CONNECTION_SCOPE ? thresholds?.getForApi(conn.id, apiId) : undefined;
+    const cfg = {
+      confirmChecks: confirmChecksOverride ?? th?.confirmChecks ?? this.deps.cfg.confirmChecks,
+      resolveChecks: th?.resolveChecks ?? this.deps.cfg.resolveChecks,
+    };
     const key = `${conn.id}|${apiId}`;
     const open = incidents.findOpen(conn.id, apiId);
     const { track, decision } = decide(this.tracks.get(key) ?? { bad: 0, ok: 0 }, open, obs, cfg);
     this.tracks.set(key, track);
 
-    const base = { connectionId: conn.id, connectionName: conn.name, apiId };
+    const base = {
+      connectionId: conn.id,
+      connectionName: conn.name,
+      apiId,
+      runbookUrl: th?.runbookUrl ?? null,
+      customMessage: th?.customMessage ?? null,
+    };
     switch (decision.kind) {
       case "open": {
         if (inMaintenance) break;
@@ -219,27 +317,79 @@ export class Monitor {
     }
   }
 
-  private async checkRules(conn: ConnectionDto) {
+  private async checkRules(conn: ConnectionDto, mode: "fast" | "slow" | "all" = "all") {
     if (!this.deps.rules) return;
     const svc = this.deps.registry.get(conn.id);
     if (!svc) return;
-    const rules = this.deps.rules.list(conn.id).filter((r) => r.enabled);
+    const rules = this.deps.rules.list(conn.id).filter((r) => {
+      if (!r.enabled) return false;
+      const isFast = FAST_WINDOWS.has(r.windowRange);
+      if (mode === "fast") return isFast;
+      if (mode === "slow") return !isFast;
+      return true;
+    });
     if (!rules.length) return;
     const apps = this.deps.functionApps.list(conn.id);
+    const now = new Date();
     for (const rule of rules) {
       try {
         const res = await evaluateRule(rule, svc, apps);
-        const wasTriggered = rule.lastEval?.triggered ?? false;
+        let alerted = this.ruleAlerted.get(rule.id);
+        if (alerted === undefined) {
+          alerted = rule.lastEval?.triggered ?? false;
+          this.ruleAlerted.set(rule.id, alerted);
+        }
         this.deps.rules.recordEval(rule.id, res);
-        if (res.triggered && !wasTriggered) {
-          if (this.deps.maintenances?.activeFor(conn.id, rule.apiId)) continue;
-          this.deps.rules.recordEvent(rule, res);
-          this.deps.log.info({ connectionId: conn.id, rule: rule.name, value: res.value }, "Règle déclenchée");
-          if (rule.notifyTeams && this.deps.notifier.notifyRule) {
-            try {
-              await this.deps.notifier.notifyRule({ connectionId: conn.id, connectionName: conn.name, rule, result: res });
-            } catch (e) {
-              this.deps.log.error({ err: e }, "Notification de règle en échec");
+
+        if (res.triggered) {
+          const streak = (this.ruleTracks.get(rule.id) ?? 0) + 1;
+          this.ruleTracks.set(rule.id, streak);
+          const needed = Math.max(1, rule.confirmChecks ?? 1);
+          if (!alerted && streak >= needed) {
+            if (this.deps.maintenances?.activeFor(conn.id, rule.apiId)) continue;
+            if (!isWithinSchedule(rule.schedule, now, rule.severity)) continue;
+            if (
+              rule.cooldownMinutes > 0 &&
+              rule.lastTriggeredAt &&
+              now.getTime() - Date.parse(rule.lastTriggeredAt) < rule.cooldownMinutes * 60_000
+            ) {
+              continue;
+            }
+            this.ruleAlerted.set(rule.id, true);
+            this.deps.rules.recordTriggeredAt(rule.id, now.toISOString());
+            this.deps.rules.recordEvent(rule, res);
+            this.deps.log.info({ connectionId: conn.id, rule: rule.name, value: res.value }, "Règle déclenchée");
+            if (rule.notifyTeams && this.deps.notifier.notifyRule) {
+              try {
+                await this.deps.notifier.notifyRule({
+                  connectionId: conn.id,
+                  connectionName: conn.name,
+                  rule,
+                  result: res,
+                  event: "triggered",
+                });
+              } catch (e) {
+                this.deps.log.error({ err: e }, "Notification de règle en échec");
+              }
+            }
+          }
+        } else {
+          this.ruleTracks.set(rule.id, 0);
+          if (alerted) {
+            this.ruleAlerted.set(rule.id, false);
+            this.deps.log.info({ connectionId: conn.id, rule: rule.name, value: res.value }, "Règle rétablie");
+            if (rule.notifyTeams && this.deps.notifier.notifyRule) {
+              try {
+                await this.deps.notifier.notifyRule({
+                  connectionId: conn.id,
+                  connectionName: conn.name,
+                  rule,
+                  result: res,
+                  event: "resolved",
+                });
+              } catch (e) {
+                this.deps.log.error({ err: e }, "Notification de rétablissement de règle en échec");
+              }
             }
           }
         }

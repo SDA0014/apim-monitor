@@ -10,20 +10,33 @@ import type {
   ChangesResult,
   Channel,
   ChannelInput,
+  ChannelSummary,
   CompareOffset,
   ConnectionInput,
   ConnectionOption,
   ConsumerSummary,
+  ErrorBudgetSummary,
   FunctionApp,
   FunctionAppBackend,
   FunctionAppInput,
   GatewayRequestLog,
+  GlobalOverviewResponse,
   HealthThresholds,
   Incident,
+  IncidentNote,
   IncidentReport,
   MaintenanceInput,
   MaintenanceWindow,
+  NotificationLog,
   OperationSummary,
+  ProbeResult,
+  PublicStatusPageData,
+  FreshservicePreviewInput,
+  FreshservicePreviewResult,
+  FsPreviewSample,
+  TeamsCardPayload,
+  TeamsChannelConfig,
+  TeamsPreviewSample,
   Range,
   RequestStatusFilter,
   RuleEvalResult,
@@ -33,6 +46,10 @@ import type {
   SsoTestResult,
   StatusCount,
   StatusPageData,
+  StatusShareToken,
+  SyntheticProbe,
+  SyntheticProbeInput,
+  SyntheticProbeWithResults,
   TestResult,
   TimePoint,
   TimeseriesCompareResult,
@@ -102,19 +119,42 @@ export const api = {
   topology: (cid: string, range: Range) => request<TopologyData>(scoped(cid, "topology", range)),
   requests: (
     cid: string,
-    opts: { range: Range; apiId?: string; status?: RequestStatusFilter; q?: string; limit?: number },
+    opts: {
+      range: Range;
+      apiId?: string;
+      status?: RequestStatusFilter;
+      q?: string;
+      limit?: number;
+      method?: string;
+      code?: number;
+      subscription?: string;
+      minMs?: number;
+      from?: string;
+      to?: string;
+    },
   ) => {
     const sp = new URLSearchParams({ range: opts.range, status: opts.status ?? "errors", limit: String(opts.limit ?? 100) });
     if (opts.apiId) sp.set("apiId", opts.apiId);
     if (opts.q?.trim()) sp.set("q", opts.q.trim());
+    if (opts.method) sp.set("method", opts.method);
+    if (opts.code !== undefined && Number.isFinite(opts.code)) sp.set("code", String(opts.code));
+    if (opts.subscription?.trim()) sp.set("subscription", opts.subscription.trim());
+    if (opts.minMs !== undefined && Number.isFinite(opts.minMs)) sp.set("minMs", String(opts.minMs));
+    if (opts.from) sp.set("from", opts.from);
+    if (opts.to) sp.set("to", opts.to);
     return request<GatewayRequestLog[]>(`/api/c/${encodeURIComponent(cid)}/requests?${sp.toString()}`);
   },
   trace: (cid: string, correlationId: string) =>
     request<TraceResult>(`/api/c/${encodeURIComponent(cid)}/trace/${encodeURIComponent(correlationId)}`),
   rules: (cid: string) =>
     request<{ rules: WatchRule[]; events: RuleEvent[] }>(`/api/c/${encodeURIComponent(cid)}/rules`),
+  channels: (cid: string) => request<ChannelSummary[]>(`/api/c/${encodeURIComponent(cid)}/channels`),
   maintenances: (cid: string) => request<MaintenanceWindow[]>(`/api/c/${encodeURIComponent(cid)}/maintenances`),
-  statusPage: (cid: string) => request<StatusPageData>(`/api/c/${encodeURIComponent(cid)}/status-page`),
+  probes: (cid: string) => request<SyntheticProbeWithResults[]>(`/api/c/${encodeURIComponent(cid)}/probes`),
+  statusPage: (cid: string, days: 7 | 30 | 90 = 7) =>
+    request<StatusPageData>(`/api/c/${encodeURIComponent(cid)}/status-page?days=${days}`),
+  publicStatus: (token: string) => request<PublicStatusPageData>(`/api/public/status/${encodeURIComponent(token)}`),
+  globalOverview: (range: Range) => request<GlobalOverviewResponse>(`/api/global/overview?range=${range}`),
   changeCompare: (cid: string, opts: { time: string; apiId?: string | null; windowMin?: number }) => {
     const sp = new URLSearchParams({ time: opts.time, windowMin: String(opts.windowMin ?? 60) });
     if (opts.apiId) sp.set("apiId", opts.apiId);
@@ -122,6 +162,8 @@ export const api = {
   },
   incidentReport: (cid: string, incidentId: string) =>
     request<IncidentReport>(`/api/c/${encodeURIComponent(cid)}/incidents/${encodeURIComponent(incidentId)}/report`),
+  incidentNotes: (cid: string, incidentId: string) =>
+    request<IncidentNote[]>(`/api/c/${encodeURIComponent(cid)}/incidents/${encodeURIComponent(incidentId)}/notes`),
 };
 
 export const admin = {
@@ -147,8 +189,22 @@ export const admin = {
   updateChannel: (id: string, input: ChannelInput) =>
     request<Channel>(`/api/admin/channels/${id}`, { method: "PUT", body: JSON.stringify(input) }, true),
   removeChannel: (id: string) => request<void>(`/api/admin/channels/${id}`, { method: "DELETE" }, true),
+  teamsPreview: (sample: TeamsPreviewSample, teams: TeamsChannelConfig) =>
+    request<TeamsCardPayload>("/api/admin/channels/teams-preview", { method: "POST", body: JSON.stringify({ sample, teams }) }, true),
+  freshservicePreview: (sample: FsPreviewSample, freshservice: FreshservicePreviewInput) =>
+    request<FreshservicePreviewResult>("/api/admin/channels/freshservice-preview", { method: "POST", body: JSON.stringify({ sample, freshservice }) }, true),
+  setChannelEnabled: (id: string, enabled: boolean) =>
+    request<Channel>(`/api/admin/channels/${id}/enabled`, { method: "POST", body: JSON.stringify({ enabled }) }, true),
   testChannel: (id: string) =>
     request<{ ok: boolean; message: string }>(`/api/admin/channels/${id}/test`, { method: "POST" }, true),
+  channelLogs: (opts: { channelId?: string; status?: "all" | "ok" | "error"; limit?: number } = {}) => {
+    const sp = new URLSearchParams();
+    if (opts.channelId) sp.set("channelId", opts.channelId);
+    if (opts.status && opts.status !== "all") sp.set("status", opts.status);
+    if (opts.limit) sp.set("limit", String(opts.limit));
+    const qs = sp.toString();
+    return request<NotificationLog[]>(`/api/admin/channels/logs${qs ? `?${qs}` : ""}`, {}, true);
+  },
   functionApps: (connectionId: string) => request<FunctionApp[]>(`/api/admin/connections/${connectionId}/function-apps`, {}, true),
   createFunctionApp: (connectionId: string, input: FunctionAppInput) =>
     request<FunctionApp>(`/api/admin/connections/${connectionId}/function-apps`, { method: "POST", body: JSON.stringify(input) }, true),
@@ -171,6 +227,28 @@ export const admin = {
   createMaintenance: (cid: string, input: MaintenanceInput) =>
     request<MaintenanceWindow>(`/api/admin/connections/${encodeURIComponent(cid)}/maintenances`, { method: "POST", body: JSON.stringify(input) }, true),
   removeMaintenance: (id: string) => request<void>(`/api/admin/maintenances/${encodeURIComponent(id)}`, { method: "DELETE" }, true),
+  acknowledgeIncident: (incidentId: string) =>
+    request<Incident>(`/api/admin/incidents/${encodeURIComponent(incidentId)}/acknowledge`, { method: "POST" }, true),
+  resolveIncident: (incidentId: string) =>
+    request<Incident>(`/api/admin/incidents/${encodeURIComponent(incidentId)}/resolve`, { method: "POST" }, true),
+  addIncidentNote: (incidentId: string, content: string) =>
+    request<IncidentNote>(`/api/admin/incidents/${encodeURIComponent(incidentId)}/notes`, { method: "POST", body: JSON.stringify({ content }) }, true),
+  listProbes: (cid: string) =>
+    request<SyntheticProbe[]>(`/api/admin/connections/${encodeURIComponent(cid)}/probes`, {}, true),
+  createProbe: (cid: string, input: SyntheticProbeInput) =>
+    request<SyntheticProbe>(`/api/admin/connections/${encodeURIComponent(cid)}/probes`, { method: "POST", body: JSON.stringify(input) }, true),
+  updateProbe: (probeId: string, input: Partial<SyntheticProbeInput>) =>
+    request<SyntheticProbe>(`/api/admin/probes/${encodeURIComponent(probeId)}`, { method: "PUT", body: JSON.stringify(input) }, true),
+  deleteProbe: (probeId: string) =>
+    request<void>(`/api/admin/probes/${encodeURIComponent(probeId)}`, { method: "DELETE" }, true),
+  runProbe: (probeId: string) =>
+    request<{ probe: SyntheticProbe; result: ProbeResult }>(`/api/admin/probes/${encodeURIComponent(probeId)}/run`, { method: "POST" }, true),
+  listStatusShares: (cid: string) =>
+    request<StatusShareToken[]>(`/api/admin/connections/${encodeURIComponent(cid)}/status-shares`, {}, true),
+  createStatusShare: (cid: string, input: { label: string; expiresInDays?: number }) =>
+    request<{ token: StatusShareToken; rawToken: string }>(`/api/admin/connections/${encodeURIComponent(cid)}/status-shares`, { method: "POST", body: JSON.stringify(input) }, true),
+  deleteStatusShare: (cid: string, tokenId: string) =>
+    request<void>(`/api/admin/connections/${encodeURIComponent(cid)}/status-shares/${encodeURIComponent(tokenId)}`, { method: "DELETE" }, true),
   users: () => request<UserDto[]>("/api/admin/users", {}, true),
   createUser: (input: UserInput) =>
     request<UserDto>("/api/admin/users", { method: "POST", body: JSON.stringify(input) }, true),

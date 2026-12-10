@@ -17,6 +17,8 @@ import { IncidentRepo } from "./incidents.js";
 import { MaintenanceRepo } from "./maintenances.js";
 import { Monitor } from "./monitor.js";
 import { TeamsNotifier } from "./notify.js";
+import { SyntheticProbeRepo } from "./probes.js";
+import { RollupRepo, StatusShareRepo } from "./rollups.js";
 import { adminRoutes } from "./routes/admin.js";
 import { authRoutes } from "./routes/auth.js";
 import { metricsRoutes } from "./routes/metrics.js";
@@ -124,6 +126,9 @@ export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } 
   const functionApps = new FunctionAppRepo(db);
   const rules = new WatchRuleRepo(db);
   const maintenances = new MaintenanceRepo(db);
+  const probes = new SyntheticProbeRepo(db, key);
+  const rollups = new RollupRepo(db);
+  const statusShares = new StatusShareRepo(db);
   const users = new UserRepo(db);
   const audit = new AuditRepo(db);
   const ssoSettings = new SsoSettingsRepo(db, key, {
@@ -145,8 +150,8 @@ export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } 
   );
 
   await app.register(authRoutes, { users, ssoSettings, audit, secretKey: key });
-  await app.register(metricsRoutes, { registry, repo, incidents, functionApps, thresholds, rules, maintenances, users, ssoSettings });
-  await app.register(adminRoutes, { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, users, ssoSettings, audit });
+  await app.register(metricsRoutes, { registry, repo, incidents, functionApps, thresholds, rules, maintenances, channels, probes, rollups, statusShares, users, ssoSettings });
+  await app.register(adminRoutes, { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, incidents, probes, statusShares, users, ssoSettings, audit });
 
   // Surveillance en tâche de fond: démarre une fois le serveur prêt, s'arrête avec lui.
   if (config.MONITOR_INTERVAL_SECONDS > 0) {
@@ -157,8 +162,11 @@ export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } 
       notifier: teams,
       changesSeen: new ChangeSeenRepo(db),
       functionApps,
+      thresholds,
       rules,
       maintenances,
+      probes,
+      rollups,
       log: app.log,
       cfg: {
         confirmChecks: config.MONITOR_CONFIRM_CHECKS,

@@ -17,13 +17,16 @@ import type {
   OperationSummary,
   Range,
   RequestFilter,
+  RuleWindow,
   StatusCount,
   TimePoint,
   TraceResult,
   TraceSpan,
 } from "../types.js";
 
-const RANGE_META: Record<Range, { minutes: number; stepMs: number; points: number }> = {
+const RANGE_META: Record<RuleWindow, { minutes: number; stepMs: number; points: number }> = {
+  "5m": { minutes: 5, stepMs: 60_000, points: 5 },
+  "15m": { minutes: 15, stepMs: 60_000, points: 15 },
   "1h": { minutes: 60, stepMs: 60_000, points: 36 },
   "6h": { minutes: 360, stepMs: 600_000, points: 36 },
   "24h": { minutes: 1440, stepMs: 1_800_000, points: 48 },
@@ -197,18 +200,18 @@ const CONSUMER_SEEDS: DemoConsumerSeed[] = [
 type DemoRequestSeed = Omit<GatewayRequestLog, "time"> & { agoMin: number };
 
 const REQUEST_SEEDS: DemoRequestSeed[] = [
-  { agoMin: 1, apiId: "orders-api", operation: "POST /v1/orders", method: "POST", responseCode: 500, backendResponseCode: 500, totalTimeMs: 2410, backendTimeMs: 2295, gatewayTimeMs: 115, correlationId: "tr-9f8a7b6c5d4e", callerIp: "10.20.4.18", errorSource: "Backend", errorReason: "SqlException", errorMessage: "Execution Timeout Expired. The timeout period elapsed prior to completion of the operation." },
-  { agoMin: 2, apiId: "orders-api", operation: "POST /v1/orders", method: "POST", responseCode: 502, backendResponseCode: 502, totalTimeMs: 1890, backendTimeMs: 1760, gatewayTimeMs: 130, correlationId: "tr-2a3b4c5d6e7f", callerIp: "198.51.100.42", errorSource: "Backend", errorReason: "BadGateway", errorMessage: "Upstream connection reset by func-orders-prd while reading response headers." },
-  { agoMin: 3, apiId: "payments-api", operation: "POST /v1/payments/capture", method: "POST", responseCode: 504, backendResponseCode: 504, totalTimeMs: 5012, backendTimeMs: 4920, gatewayTimeMs: 92, correlationId: "tr-8c7d6e5f4a3b", callerIp: "10.20.12.7", errorSource: "Backend", errorReason: "GatewayTimeout", errorMessage: "Request to payment gateway timed out after 4500 ms." },
-  { agoMin: 5, apiId: "orders-api", operation: "GET /v1/orders/{id}", method: "GET", responseCode: 500, backendResponseCode: 500, totalTimeMs: 1120, backendTimeMs: 1060, gatewayTimeMs: 60, correlationId: "tr-1b2c3d4e5f60", callerIp: "10.20.4.18", errorSource: "Backend", errorReason: "RedisTimeout", errorMessage: "Timeout performing GET order:cache:9921, inst: 6, mgr: Inactive." },
-  { agoMin: 6, apiId: "catalog-api", operation: "GET /v1/products", method: "GET", responseCode: 429, backendResponseCode: null, totalTimeMs: 18, backendTimeMs: 0, gatewayTimeMs: 18, correlationId: "tr-5e6f7a8b9c0d", callerIp: "198.51.100.42", errorSource: "Gateway", errorReason: "RateLimitExceeded", errorMessage: "Rate limit is exceeded. Try again in 12 seconds." },
-  { agoMin: 8, apiId: "auth-api", operation: "POST /v1/token", method: "POST", responseCode: 401, backendResponseCode: null, totalTimeMs: 24, backendTimeMs: 0, gatewayTimeMs: 24, correlationId: "tr-4d5e6f7a8b9c", callerIp: "10.20.12.9", errorSource: "Gateway", errorReason: "Unauthorized", errorMessage: "JWT signature validation failed." },
-  { agoMin: 10, apiId: "orders-api", operation: "PATCH /v1/orders/{id}/status", method: "PATCH", responseCode: 500, backendResponseCode: 500, totalTimeMs: 1450, backendTimeMs: 1360, gatewayTimeMs: 90, correlationId: "tr-7f8e9d0c1b2a", callerIp: "10.20.4.18", errorSource: "Backend", errorReason: "SqlException", errorMessage: "Deadlock victim on table dbo.OrderItems." },
-  { agoMin: 12, apiId: "payments-api", operation: "POST /v1/payments/authorize", method: "POST", responseCode: 502, backendResponseCode: 502, totalTimeMs: 1640, backendTimeMs: 1510, gatewayTimeMs: 130, correlationId: "tr-6a7b8c9d0e1f", callerIp: "10.20.12.7", errorSource: "Backend", errorReason: "BadGateway", errorMessage: "Upstream HTTP 502 from func-payments-prd." },
-  { agoMin: 15, apiId: "catalog-api", operation: "GET /v1/products/{id}", method: "GET", responseCode: 404, backendResponseCode: 404, totalTimeMs: 42, backendTimeMs: 31, gatewayTimeMs: 11, correlationId: "tr-3c4d5e6f7a8b", callerIp: "10.20.4.18", errorSource: null, errorReason: null, errorMessage: null },
-  { agoMin: 18, apiId: "catalog-api", operation: "GET /v1/products", method: "GET", responseCode: 200, backendResponseCode: 200, totalTimeMs: 68, backendTimeMs: 52, gatewayTimeMs: 16, correlationId: "tr-0e1f2a3b4c5d", callerIp: "10.20.4.18", errorSource: null, errorReason: null, errorMessage: null },
-  { agoMin: 21, apiId: "inventory-api", operation: "GET /v1/stock/{sku}", method: "GET", responseCode: 200, backendResponseCode: 200, totalTimeMs: 1140, backendTimeMs: 1090, gatewayTimeMs: 50, correlationId: "tr-a1b2c3d4e5f6", callerIp: "10.20.1.5", errorSource: null, errorReason: null, errorMessage: null },
-  { agoMin: 25, apiId: "notifications-api", operation: "POST /v1/notifications/email", method: "POST", responseCode: 202, backendResponseCode: 202, totalTimeMs: 145, backendTimeMs: 118, gatewayTimeMs: 27, correlationId: "tr-b2c3d4e5f6a7", callerIp: "10.20.12.9", errorSource: null, errorReason: null, errorMessage: null },
+  { agoMin: 1, apiId: "orders-api", operation: "POST /v1/orders", method: "POST", responseCode: 500, backendResponseCode: 500, totalTimeMs: 2410, backendTimeMs: 2295, gatewayTimeMs: 115, correlationId: "tr-9f8a7b6c5d4e", callerIp: "10.20.4.18", subscription: "web-checkout", product: "E-Commerce", requestSize: 1840, responseSize: 412, errorSource: "Backend", errorReason: "SqlException", errorMessage: "Execution Timeout Expired. The timeout period elapsed prior to completion of the operation." },
+  { agoMin: 2, apiId: "orders-api", operation: "POST /v1/orders", method: "POST", responseCode: 502, backendResponseCode: 502, totalTimeMs: 1890, backendTimeMs: 1760, gatewayTimeMs: 130, correlationId: "tr-2a3b4c5d6e7f", callerIp: "198.51.100.42", subscription: "mobile-ios", product: "Mobile", requestSize: 1620, responseSize: 295, errorSource: "Backend", errorReason: "BadGateway", errorMessage: "Upstream connection reset by func-orders-prd while reading response headers." },
+  { agoMin: 3, apiId: "payments-api", operation: "POST /v1/payments/capture", method: "POST", responseCode: 504, backendResponseCode: 504, totalTimeMs: 5012, backendTimeMs: 4920, gatewayTimeMs: 92, correlationId: "tr-8c7d6e5f4a3b", callerIp: "10.20.12.7", subscription: "partner-erp", product: "B2B Partners", requestSize: 940, responseSize: 180, errorSource: "Backend", errorReason: "GatewayTimeout", errorMessage: "Request to payment gateway timed out after 4500 ms." },
+  { agoMin: 5, apiId: "orders-api", operation: "GET /v1/orders/{id}", method: "GET", responseCode: 500, backendResponseCode: 500, totalTimeMs: 1120, backendTimeMs: 1060, gatewayTimeMs: 60, correlationId: "tr-1b2c3d4e5f60", callerIp: "10.20.4.18", subscription: "web-checkout", product: "E-Commerce", requestSize: 310, responseSize: 380, errorSource: "Backend", errorReason: "RedisTimeout", errorMessage: "Timeout performing GET order:cache:9921, inst: 6, mgr: Inactive." },
+  { agoMin: 6, apiId: "catalog-api", operation: "GET /v1/products", method: "GET", responseCode: 429, backendResponseCode: null, totalTimeMs: 18, backendTimeMs: 0, gatewayTimeMs: 18, correlationId: "tr-5e6f7a8b9c0d", callerIp: "198.51.100.42", subscription: "mobile-ios", product: "Mobile", requestSize: 280, responseSize: 148, errorSource: "Gateway", errorReason: "RateLimitExceeded", errorMessage: "Rate limit is exceeded. Try again in 12 seconds." },
+  { agoMin: 8, apiId: "auth-api", operation: "POST /v1/token", method: "POST", responseCode: 401, backendResponseCode: null, totalTimeMs: 24, backendTimeMs: 0, gatewayTimeMs: 24, correlationId: "tr-4d5e6f7a8b9c", callerIp: "10.20.12.9", subscription: "b2b-sync", product: "B2B Partners", requestSize: 520, responseSize: 120, errorSource: "Gateway", errorReason: "Unauthorized", errorMessage: "JWT signature validation failed." },
+  { agoMin: 10, apiId: "orders-api", operation: "PATCH /v1/orders/{id}/status", method: "PATCH", responseCode: 500, backendResponseCode: 500, totalTimeMs: 1450, backendTimeMs: 1360, gatewayTimeMs: 90, correlationId: "tr-7f8e9d0c1b2a", callerIp: "10.20.4.18", subscription: "web-checkout", product: "E-Commerce", requestSize: 640, responseSize: 410, errorSource: "Backend", errorReason: "SqlException", errorMessage: "Deadlock victim on table dbo.OrderItems." },
+  { agoMin: 12, apiId: "payments-api", operation: "POST /v1/payments/authorize", method: "POST", responseCode: 502, backendResponseCode: 502, totalTimeMs: 1640, backendTimeMs: 1510, gatewayTimeMs: 130, correlationId: "tr-6a7b8c9d0e1f", callerIp: "10.20.12.7", subscription: "partner-erp", product: "B2B Partners", requestSize: 1120, responseSize: 240, errorSource: "Backend", errorReason: "BadGateway", errorMessage: "Upstream HTTP 502 from func-payments-prd." },
+  { agoMin: 15, apiId: "catalog-api", operation: "GET /v1/products/{id}", method: "GET", responseCode: 404, backendResponseCode: 404, totalTimeMs: 42, backendTimeMs: 31, gatewayTimeMs: 11, correlationId: "tr-3c4d5e6f7a8b", callerIp: "10.20.4.18", subscription: "web-checkout", product: "E-Commerce", requestSize: 290, responseSize: 96, errorSource: null, errorReason: null, errorMessage: null },
+  { agoMin: 18, apiId: "catalog-api", operation: "GET /v1/products", method: "GET", responseCode: 200, backendResponseCode: 200, totalTimeMs: 68, backendTimeMs: 52, gatewayTimeMs: 16, correlationId: "tr-0e1f2a3b4c5d", callerIp: "10.20.4.18", subscription: "web-checkout", product: "E-Commerce", requestSize: 270, responseSize: 18420, errorSource: null, errorReason: null, errorMessage: null },
+  { agoMin: 21, apiId: "inventory-api", operation: "GET /v1/stock/{sku}", method: "GET", responseCode: 200, backendResponseCode: 200, totalTimeMs: 1140, backendTimeMs: 1090, gatewayTimeMs: 50, correlationId: "tr-a1b2c3d4e5f6", callerIp: "10.20.1.5", subscription: "internal-cron", product: "Internal", requestSize: 210, responseSize: 840, errorSource: null, errorReason: null, errorMessage: null },
+  { agoMin: 25, apiId: "notifications-api", operation: "POST /v1/notifications/email", method: "POST", responseCode: 202, backendResponseCode: 202, totalTimeMs: 145, backendTimeMs: 118, gatewayTimeMs: 27, correlationId: "tr-b2c3d4e5f6a7", callerIp: "10.20.12.9", subscription: "b2b-sync", product: "B2B Partners", requestSize: 2450, responseSize: 64, errorSource: null, errorReason: null, errorMessage: null },
 ];
 
 /** Service de métriques fictives génériques utilisé uniquement lorsque ENABLE_DEMO=true. */
@@ -247,7 +250,7 @@ export class MockService implements MetricsService {
     };
   }
 
-  async overview(range: Range): Promise<ApiSummary[]> {
+  async overview(range: RuleWindow): Promise<ApiSummary[]> {
     const { minutes } = RANGE_META[range];
     const overrideMap = new Map((this.listApiIpOverrides?.() ?? []).map((o) => [o.apiId, o.allowedIps]));
 
@@ -355,7 +358,7 @@ export class MockService implements MetricsService {
     }));
   }
 
-  async operations(apiId: string, range: Range): Promise<OperationSummary[]> {
+  async operations(apiId: string, range: RuleWindow): Promise<OperationSummary[]> {
     const p = PROFILES.find((x) => x.apiId === apiId) ?? PROFILES[0]!;
     const { minutes } = RANGE_META[range];
     const th = this.thresholdsFor(apiId);
@@ -381,7 +384,7 @@ export class MockService implements MetricsService {
     });
   }
 
-  async statusCodes(apiId: string, range: Range): Promise<StatusCount[]> {
+  async statusCodes(apiId: string, range: RuleWindow): Promise<StatusCount[]> {
     const p = PROFILES.find((x) => x.apiId === apiId) ?? PROFILES[0]!;
     const { minutes } = RANGE_META[range];
     const th = this.thresholdsFor(apiId);
@@ -392,7 +395,7 @@ export class MockService implements MetricsService {
       .filter((x) => x.count > 0);
   }
 
-  async consumers(range: Range, apiId?: string): Promise<ConsumerSummary[]> {
+  async consumers(range: RuleWindow, apiId?: string): Promise<ConsumerSummary[]> {
     const { minutes } = RANGE_META[range];
     const th = this.thresholdsFor(apiId);
     const baseRate = apiId
@@ -426,7 +429,7 @@ export class MockService implements MetricsService {
     });
   }
 
-  async changes(range: Range): Promise<ChangesResult> {
+  async changes(range: RuleWindow): Promise<ChangesResult> {
     const cutoff = Date.now() - RANGE_META[range].minutes * 60_000;
     const raw: (ChangeEvent & { agoMin: number })[] = [
       { agoMin: 28, id: "chg-1", time: "", kind: "deployment", status: "succeeded", resourceType: "function_app", resource: "func-orders-prd", slot: "production", apiId: null, operation: "Microsoft.Web/sites/deployments/write", actor: "deploy-pipeline@example.com" },
@@ -448,7 +451,7 @@ export class MockService implements MetricsService {
     return { available: true, events };
   }
 
-  async backend(apps: FunctionAppRef[], range: Range): Promise<FunctionAppBackend[]> {
+  async backend(apps: FunctionAppRef[], range: RuleWindow): Promise<FunctionAppBackend[]> {
     const { minutes } = RANGE_META[range];
     const nowMs = Date.now();
 
@@ -544,8 +547,12 @@ export class MockService implements MetricsService {
 
   async requests(range: Range, filter: RequestFilter): Promise<GatewayRequestLog[]> {
     const cutoff = Date.now() - RANGE_META[range].minutes * 60_000;
+    const fromMs = filter.from ? Date.parse(filter.from) : NaN;
+    const toMs = filter.to ? Date.parse(filter.to) : NaN;
     const status = filter.status ?? "errors";
     const needle = filter.q?.trim().toLowerCase() ?? "";
+    const methodFilter = filter.method?.trim().toUpperCase();
+    const subFilter = filter.subscription?.trim().toLowerCase();
     const th = this.thresholdsFor(filter.apiId);
     const overrideMap = new Map((this.listApiIpOverrides?.() ?? []).map((o) => [o.apiId, o.allowedIps]));
 
@@ -553,10 +560,24 @@ export class MockService implements MetricsService {
       ...r,
       time: new Date(Date.now() - agoMin * 60_000).toISOString(),
     }))
-      .filter((r) => Date.parse(r.time) >= cutoff)
+      .filter((r) => {
+        const ts = Date.parse(r.time);
+        if (Number.isFinite(fromMs)) {
+          if (ts < fromMs) return false;
+        } else if (ts < cutoff) {
+          return false;
+        }
+        if (Number.isFinite(toMs) && ts > toMs) return false;
+        return true;
+      })
       .filter((r) => !filter.apiId || r.apiId === filter.apiId)
+      .filter((r) => !methodFilter || r.method.toUpperCase() === methodFilter)
+      .filter((r) => filter.code === undefined || r.responseCode === filter.code)
+      .filter((r) => filter.minMs === undefined || r.totalTimeMs >= filter.minMs)
+      .filter((r) => !subFilter || (r.subscription ?? "(sans abonnement)").toLowerCase() === subFilter)
       .filter((r) => matchesAllowedIp(r.callerIp, overrideMap.get(r.apiId) ?? th.allowedIps))
       .filter((r) => {
+        if (filter.code !== undefined) return true;
         const apiTh = this.thresholdsFor(r.apiId);
         if (status === "all") return true;
         if (isIgnoredCode(r.responseCode, apiTh)) return false;
@@ -572,6 +593,7 @@ export class MockService implements MetricsService {
           r.correlationId.toLowerCase().includes(needle) ||
           r.operation.toLowerCase().includes(needle) ||
           (r.callerIp ?? "").toLowerCase().includes(needle) ||
+          (r.subscription ?? "").toLowerCase().includes(needle) ||
           (r.errorReason ?? "").toLowerCase().includes(needle) ||
           (r.errorMessage ?? "").toLowerCase().includes(needle),
       )
@@ -613,13 +635,14 @@ export class MockService implements MetricsService {
 
   demoIncidents(): IncidentDto[] {
     const t = (agoMin: number) => new Date(Date.now() - agoMin * 60_000).toISOString();
+    const base = { acknowledgedAt: null, acknowledgedBy: null, resolvedBy: null };
     return [
-      { id: "demo-inc-1", connectionId: "demo", apiId: "orders-api", health: "down", reason: "operation_errors", startedAt: t(24), resolvedAt: null },
-      { id: "demo-inc-2", connectionId: "demo", apiId: "payments-api", health: "degraded", reason: "latency", startedAt: t(46), resolvedAt: null },
-      { id: "demo-inc-3", connectionId: "demo", apiId: "orders-api", health: "degraded", reason: "errors", startedAt: t(18 * 60), resolvedAt: t(17 * 60 + 15) },
-      { id: "demo-inc-4", connectionId: "demo", apiId: "catalog-api", health: "degraded", reason: "latency", startedAt: t(42 * 60), resolvedAt: t(41 * 60 + 40) },
-      { id: "demo-inc-5", connectionId: "demo", apiId: "auth-api", health: "down", reason: "traffic_drop", startedAt: t(78 * 60), resolvedAt: t(77 * 60 + 30) },
-      { id: "demo-inc-6", connectionId: "demo", apiId: "payments-api", health: "down", reason: "errors", startedAt: t(110 * 60), resolvedAt: t(109 * 60 + 10) },
+      { id: "demo-inc-1", connectionId: "demo", apiId: "orders-api", health: "down", reason: "operation_errors", startedAt: t(24), resolvedAt: null, ...base },
+      { id: "demo-inc-2", connectionId: "demo", apiId: "payments-api", health: "degraded", reason: "latency", startedAt: t(46), resolvedAt: null, ...base },
+      { id: "demo-inc-3", connectionId: "demo", apiId: "orders-api", health: "degraded", reason: "errors", startedAt: t(18 * 60), resolvedAt: t(17 * 60 + 15), ...base },
+      { id: "demo-inc-4", connectionId: "demo", apiId: "catalog-api", health: "degraded", reason: "latency", startedAt: t(42 * 60), resolvedAt: t(41 * 60 + 40), ...base },
+      { id: "demo-inc-5", connectionId: "demo", apiId: "auth-api", health: "down", reason: "traffic_drop", startedAt: t(78 * 60), resolvedAt: t(77 * 60 + 30), ...base },
+      { id: "demo-inc-6", connectionId: "demo", apiId: "payments-api", health: "down", reason: "errors", startedAt: t(110 * 60), resolvedAt: t(109 * 60 + 10), ...base },
     ];
   }
 }

@@ -12,6 +12,15 @@ type Row = {
   error_codes?: string;
   ignored_codes?: string;
   allowed_ips?: string;
+  enable_errors?: number;
+  enable_latency?: number;
+  enable_traffic_drop?: number;
+  enable_silence?: number;
+  enable_operation_errors?: number;
+  confirm_checks?: number | null;
+  resolve_checks?: number | null;
+  runbook_url?: string | null;
+  custom_message?: string | null;
 };
 
 type ApiRow = Row & { api_id: string };
@@ -31,11 +40,21 @@ function parseJsonArray<T>(raw: string | undefined, fallback: T[]): T[] {
   }
 }
 
-function normalizeRules(t: HealthThresholds): { errorCodes: string[]; ignoredCodes: number[]; allowedIps: string[] } {
-  const errorCodes = Array.from(new Set(t.errorCodes ?? DEFAULT_THRESHOLDS.errorCodes));
-  const ignoredCodes = Array.from(new Set(t.ignoredCodes ?? DEFAULT_THRESHOLDS.ignoredCodes)).sort((a, b) => a - b);
-  const allowedIps = normalizeIpList(t.allowedIps);
-  return { errorCodes, ignoredCodes, allowedIps };
+function normalizeRules(t: HealthThresholds) {
+  return {
+    errorCodes: Array.from(new Set(t.errorCodes ?? DEFAULT_THRESHOLDS.errorCodes)),
+    ignoredCodes: Array.from(new Set(t.ignoredCodes ?? DEFAULT_THRESHOLDS.ignoredCodes)).sort((a, b) => a - b),
+    allowedIps: normalizeIpList(t.allowedIps),
+    enableErrors: t.enableErrors !== false,
+    enableLatency: t.enableLatency !== false,
+    enableTrafficDrop: t.enableTrafficDrop !== false,
+    enableSilence: t.enableSilence !== false,
+    enableOperationErrors: t.enableOperationErrors !== false,
+    confirmChecks: t.confirmChecks ?? null,
+    resolveChecks: t.resolveChecks ?? null,
+    runbookUrl: t.runbookUrl?.trim() || null,
+    customMessage: t.customMessage?.trim() || null,
+  };
 }
 
 const mapRow = (r: Row, custom: boolean, scope: "connection" | "api"): ThresholdDto => ({
@@ -47,6 +66,15 @@ const mapRow = (r: Row, custom: boolean, scope: "connection" | "api"): Threshold
   errorCodes: parseJsonArray<string>(r.error_codes, DEFAULT_THRESHOLDS.errorCodes),
   ignoredCodes: parseJsonArray<number>(r.ignored_codes, DEFAULT_THRESHOLDS.ignoredCodes),
   allowedIps: normalizeIpList(parseJsonArray<string>(r.allowed_ips, DEFAULT_THRESHOLDS.allowedIps)),
+  enableErrors: (r.enable_errors ?? 1) === 1,
+  enableLatency: (r.enable_latency ?? 1) === 1,
+  enableTrafficDrop: (r.enable_traffic_drop ?? 1) === 1,
+  enableSilence: (r.enable_silence ?? 1) === 1,
+  enableOperationErrors: (r.enable_operation_errors ?? 1) === 1,
+  confirmChecks: r.confirm_checks ?? null,
+  resolveChecks: r.resolve_checks ?? null,
+  runbookUrl: r.runbook_url ?? null,
+  customMessage: r.custom_message ?? null,
   custom,
   scope,
 });
@@ -64,11 +92,16 @@ export class ThresholdRepo {
 
   set(connectionId: string, t: HealthThresholds): ThresholdDto {
     const now = new Date().toISOString();
-    const { errorCodes, ignoredCodes, allowedIps } = normalizeRules(t);
+    const norm = normalizeRules(t);
     this.db
       .prepare(
-        `INSERT INTO connection_thresholds (connection_id, down_error_rate, degraded_error_rate, degraded_p95_ms, traffic_drop_ratio, slo_target, error_codes, ignored_codes, allowed_ips, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO connection_thresholds (
+           connection_id, down_error_rate, degraded_error_rate, degraded_p95_ms, traffic_drop_ratio, slo_target,
+           error_codes, ignored_codes, allowed_ips,
+           enable_errors, enable_latency, enable_traffic_drop, enable_silence, enable_operation_errors,
+           confirm_checks, resolve_checks, runbook_url, custom_message, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
            down_error_rate = excluded.down_error_rate,
            degraded_error_rate = excluded.degraded_error_rate,
@@ -78,6 +111,15 @@ export class ThresholdRepo {
            error_codes = excluded.error_codes,
            ignored_codes = excluded.ignored_codes,
            allowed_ips = excluded.allowed_ips,
+           enable_errors = excluded.enable_errors,
+           enable_latency = excluded.enable_latency,
+           enable_traffic_drop = excluded.enable_traffic_drop,
+           enable_silence = excluded.enable_silence,
+           enable_operation_errors = excluded.enable_operation_errors,
+           confirm_checks = excluded.confirm_checks,
+           resolve_checks = excluded.resolve_checks,
+           runbook_url = excluded.runbook_url,
+           custom_message = excluded.custom_message,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -87,12 +129,21 @@ export class ThresholdRepo {
         t.degradedP95Ms,
         t.trafficDropRatio,
         t.sloTarget,
-        JSON.stringify(errorCodes),
-        JSON.stringify(ignoredCodes),
-        JSON.stringify(allowedIps),
+        JSON.stringify(norm.errorCodes),
+        JSON.stringify(norm.ignoredCodes),
+        JSON.stringify(norm.allowedIps),
+        norm.enableErrors ? 1 : 0,
+        norm.enableLatency ? 1 : 0,
+        norm.enableTrafficDrop ? 1 : 0,
+        norm.enableSilence ? 1 : 0,
+        norm.enableOperationErrors ? 1 : 0,
+        norm.confirmChecks,
+        norm.resolveChecks,
+        norm.runbookUrl,
+        norm.customMessage,
         now,
       );
-    return { ...t, errorCodes, ignoredCodes, allowedIps, custom: true, scope: "connection" };
+    return { ...t, ...norm, custom: true, scope: "connection" };
   }
 
   setAllowedIps(connectionId: string, allowedIps: string[]): ThresholdDto {
@@ -125,11 +176,16 @@ export class ThresholdRepo {
 
   setForApi(connectionId: string, apiId: string, t: HealthThresholds): ThresholdDto {
     const now = new Date().toISOString();
-    const { errorCodes, ignoredCodes, allowedIps } = normalizeRules(t);
+    const norm = normalizeRules(t);
     this.db
       .prepare(
-        `INSERT INTO api_thresholds (connection_id, api_id, down_error_rate, degraded_error_rate, degraded_p95_ms, traffic_drop_ratio, slo_target, error_codes, ignored_codes, allowed_ips, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO api_thresholds (
+           connection_id, api_id, down_error_rate, degraded_error_rate, degraded_p95_ms, traffic_drop_ratio, slo_target,
+           error_codes, ignored_codes, allowed_ips,
+           enable_errors, enable_latency, enable_traffic_drop, enable_silence, enable_operation_errors,
+           confirm_checks, resolve_checks, runbook_url, custom_message, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(connection_id, api_id) DO UPDATE SET
            down_error_rate = excluded.down_error_rate,
            degraded_error_rate = excluded.degraded_error_rate,
@@ -139,6 +195,15 @@ export class ThresholdRepo {
            error_codes = excluded.error_codes,
            ignored_codes = excluded.ignored_codes,
            allowed_ips = excluded.allowed_ips,
+           enable_errors = excluded.enable_errors,
+           enable_latency = excluded.enable_latency,
+           enable_traffic_drop = excluded.enable_traffic_drop,
+           enable_silence = excluded.enable_silence,
+           enable_operation_errors = excluded.enable_operation_errors,
+           confirm_checks = excluded.confirm_checks,
+           resolve_checks = excluded.resolve_checks,
+           runbook_url = excluded.runbook_url,
+           custom_message = excluded.custom_message,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -149,12 +214,21 @@ export class ThresholdRepo {
         t.degradedP95Ms,
         t.trafficDropRatio,
         t.sloTarget,
-        JSON.stringify(errorCodes),
-        JSON.stringify(ignoredCodes),
-        JSON.stringify(allowedIps),
+        JSON.stringify(norm.errorCodes),
+        JSON.stringify(norm.ignoredCodes),
+        JSON.stringify(norm.allowedIps),
+        norm.enableErrors ? 1 : 0,
+        norm.enableLatency ? 1 : 0,
+        norm.enableTrafficDrop ? 1 : 0,
+        norm.enableSilence ? 1 : 0,
+        norm.enableOperationErrors ? 1 : 0,
+        norm.confirmChecks,
+        norm.resolveChecks,
+        norm.runbookUrl,
+        norm.customMessage,
         now,
       );
-    return { ...t, errorCodes, ignoredCodes, allowedIps, custom: true, scope: "api" };
+    return { ...t, ...norm, custom: true, scope: "api" };
   }
 
   resetForApi(connectionId: string, apiId: string): ThresholdDto {

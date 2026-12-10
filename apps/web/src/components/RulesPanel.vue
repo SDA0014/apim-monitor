@@ -2,7 +2,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, reactive, ref, watch } from "vue";
 import { admin, api } from "../lib/api";
-import type { AdminConnection, Range, RuleEvalResult, RuleFamily, RuleMetric, RuleSeverity, WatchRule, WatchRuleInput } from "../types";
+import type { AdminConnection, AlertSchedule, RuleEvalResult, RuleFamily, RuleMetric, RuleOperator, RuleSeverity, RuleWindow, WatchRule, WatchRuleInput } from "../types";
+import AlertScheduleConfig from "./AlertScheduleConfig.vue";
 import Icon from "./layout/Icon.vue";
 
 const props = defineProps<{ connections: AdminConnection[] }>();
@@ -22,6 +23,14 @@ const q = useQuery({
   queryFn: () => admin.rules(selectedId.value),
   enabled: computed(() => Boolean(selectedId.value)),
 });
+
+const channelsQ = useQuery({
+  queryKey: ["channels-summary", selectedId],
+  queryFn: () => api.channels(selectedId.value),
+  enabled: computed(() => Boolean(selectedId.value)),
+  retry: false,
+});
+const channelMap = computed(() => new Map((channelsQ.data.value ?? []).map((c) => [c.id, c])));
 
 const knownApisQ = useQuery({
   queryKey: ["overview", selectedId, "7d"],
@@ -51,14 +60,26 @@ const FAMILY_META: Record<RuleFamily, { label: string; badge: string }> = {
   },
 };
 
+const OP_LABELS: Record<RuleOperator, string> = { gte: "≥", gt: ">", lte: "≤", lt: "<" };
+
 const METRIC_OPTIONS: Record<
   RuleFamily,
-  { value: RuleMetric; label: string; targetLabel: string; targetPlaceholder: string; unit: string; defaultThreshold: number }[]
+  { value: RuleMetric; label: string; targetLabel: string; targetPlaceholder: string; unit: string; defaultThreshold: number; defaultOp?: RuleOperator; step?: string }[]
 > = {
   apim: [
-    { value: "status_code", label: "Codes HTTP précis (401, 429, 5xx…)", targetLabel: "Code(s) HTTP (séparés par virgule)", targetPlaceholder: "401,403 ou 429 ou 5xx", unit: "occ.", defaultThreshold: 10 },
-    { value: "operation_errors", label: "Erreurs 5xx sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "GetOrder (vide = toutes)", unit: "err.", defaultThreshold: 5 },
+    { value: "status_code", label: "Codes HTTP précis (volume)", targetLabel: "Code(s) HTTP (séparés par virgule)", targetPlaceholder: "401,403 ou 429 ou 5xx", unit: "occ.", defaultThreshold: 10 },
+    { value: "status_code_rate", label: "Taux de codes HTTP (%)", targetLabel: "Code(s) HTTP (séparés par virgule)", targetPlaceholder: "429 ou 5xx", unit: "%", defaultThreshold: 2, step: "0.1" },
+    { value: "operation_errors", label: "Erreurs sur une route / opération (volume)", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "GetOrder (vide = toutes)", unit: "err.", defaultThreshold: 5 },
+    { value: "operation_error_rate", label: "Taux d'erreur sur une route (%)", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "GetOrder (vide = toutes)", unit: "%", defaultThreshold: 5, step: "0.1" },
     { value: "operation_latency", label: "Latence p95 sur une route / opération", targetLabel: "Filtre d'opération (optionnel)", targetPlaceholder: "GetOrder (vide = toutes)", unit: "ms", defaultThreshold: 800 },
+    { value: "api_error_rate", label: "Taux d'erreur global d'API (%)", targetLabel: "Non utilisé", targetPlaceholder: "(laisser vide)", unit: "%", defaultThreshold: 2, step: "0.1" },
+    { value: "api_availability", label: "Disponibilité globale d'API (%)", targetLabel: "Non utilisé", targetPlaceholder: "(laisser vide)", unit: "%", defaultThreshold: 99.5, defaultOp: "lt", step: "0.1" },
+    { value: "api_latency_p95", label: "Latence API p95 (ms)", targetLabel: "Non utilisé", targetPlaceholder: "(laisser vide)", unit: "ms", defaultThreshold: 800 },
+    { value: "api_latency_p99", label: "Latence API p99 (ms)", targetLabel: "Non utilisé", targetPlaceholder: "(laisser vide)", unit: "ms", defaultThreshold: 1500 },
+    { value: "api_requests", label: "Volume total de requêtes API", targetLabel: "Non utilisé", targetPlaceholder: "(laisser vide)", unit: "req.", defaultThreshold: 10, defaultOp: "lt" },
+    { value: "consumer_errors", label: "Erreurs par consommateur (abonnement)", targetLabel: "Filtre consommateur / produit (optionnel)", targetPlaceholder: "partner-erp (vide = tous)", unit: "err.", defaultThreshold: 10 },
+    { value: "consumer_throttling", label: "Throttling 429 par consommateur", targetLabel: "Filtre consommateur / produit (optionnel)", targetPlaceholder: "partner-erp (vide = tous)", unit: "429", defaultThreshold: 10 },
+    { value: "consumer_auth_errors", label: "Erreurs Auth 401/403 par consommateur", targetLabel: "Filtre consommateur / produit (optionnel)", targetPlaceholder: "mobile-ios (vide = tous)", unit: "err.", defaultThreshold: 10 },
   ],
   backend: [
     { value: "exception_type", label: "Type d'exception Application Insights", targetLabel: "Motif d'exception ou méthode", targetPlaceholder: "TimeoutException (vide = toutes)", unit: "exc.", defaultThreshold: 3 },
@@ -75,39 +96,50 @@ const METRIC_OPTIONS: Record<
 
 const PRESETS: { label: string; input: WatchRuleInput }[] = [
   {
-    label: "Pic 401/403 (Auth)",
-    input: { name: "Pic d'erreurs 401/403", family: "apim", metric: "status_code", target: "401,403", apiId: null, threshold: 5, windowRange: "1h", severity: "degraded", notifyTeams: true, enabled: true },
+    label: "Dispo < 99,5 % (15m)",
+    input: { name: "Disponibilité sous 99,5 %", family: "apim", metric: "api_availability", target: null, apiId: null, operator: "lt", threshold: 99.5, windowRange: "15m", severity: "down", notifyTeams: true, confirmChecks: 2, enabled: true },
   },
   {
-    label: "Throttling 429",
-    input: { name: "Limitation de débit (HTTP 429)", family: "apim", metric: "status_code", target: "429", apiId: null, threshold: 10, windowRange: "1h", severity: "degraded", notifyTeams: true, enabled: true },
+    label: "Taux 429 > 2 % (15m)",
+    input: { name: "Taux de throttling 429 élevé", family: "apim", metric: "status_code_rate", target: "429", apiId: null, operator: "gt", threshold: 2, windowRange: "15m", severity: "degraded", notifyTeams: true, enabled: true },
+  },
+  {
+    label: "Throttling consommateur",
+    input: { name: "Throttling 429 consommateur", family: "apim", metric: "consumer_throttling", target: "", apiId: null, operator: "gte", threshold: 10, windowRange: "15m", severity: "degraded", notifyTeams: true, enabled: true },
+  },
+  {
+    label: "Pic 401/403 (Auth)",
+    input: { name: "Pic d'erreurs 401/403", family: "apim", metric: "status_code", target: "401,403", apiId: null, operator: "gte", threshold: 5, windowRange: "1h", severity: "degraded", notifyTeams: true, enabled: true },
   },
   {
     label: "Dépendance en échec",
-    input: { name: "Échec dépendance SQL/HTTP", family: "backend", metric: "dependency_failures", target: "", apiId: null, threshold: 1, windowRange: "1h", severity: "down", notifyTeams: true, enabled: true },
-  },
-  {
-    label: "Redémarrages Functions",
-    input: { name: "Arrêts hôte JobHost", family: "backend", metric: "host_restarts", target: "stop", apiId: null, threshold: 3, windowRange: "1h", severity: "info", notifyTeams: false, enabled: true },
+    input: { name: "Échec dépendance SQL/HTTP", family: "backend", metric: "dependency_failures", target: "", apiId: null, operator: "gte", threshold: 1, windowRange: "15m", severity: "down", notifyTeams: true, enabled: true },
   },
   {
     label: "Policy APIM modifiée",
-    input: { name: "Modification de policy APIM", family: "activity", metric: "azure_operation", target: "POLICIES/WRITE", apiId: null, threshold: 1, windowRange: "24h", severity: "info", notifyTeams: true, enabled: true },
+    input: { name: "Modification de policy APIM", family: "activity", metric: "azure_operation", target: "POLICIES/WRITE", apiId: null, operator: "gte", threshold: 1, windowRange: "24h", severity: "info", notifyTeams: true, enabled: true },
   },
 ];
 
 const editing = ref<WatchRule | "new" | null>(null);
 const formError = ref("");
-const form = reactive<WatchRuleInput>({
+const form = reactive({
   name: "",
-  family: "apim",
-  metric: "status_code",
+  family: "apim" as RuleFamily,
+  metric: "status_code" as RuleMetric,
   target: "",
-  apiId: null,
+  apiId: null as string | null,
+  operator: "gte" as RuleOperator,
   threshold: 5,
-  windowRange: "1h",
-  severity: "degraded",
+  windowRange: "15m" as RuleWindow,
+  severity: "degraded" as RuleSeverity,
   notifyTeams: true,
+  channelIds: [] as string[],
+  confirmChecks: 1,
+  cooldownMinutes: 0,
+  schedule: null as AlertSchedule | null,
+  runbookUrl: "",
+  customMessage: "",
   enabled: true,
 });
 
@@ -119,10 +151,12 @@ function onFamilyChange() {
   const first = METRIC_OPTIONS[form.family][0]!;
   form.metric = first.value;
   form.threshold = first.defaultThreshold;
+  form.operator = first.defaultOp ?? "gte";
 }
 
 function onMetricChange() {
   form.threshold = currentMetricMeta.value.defaultThreshold;
+  form.operator = currentMetricMeta.value.defaultOp ?? "gte";
 }
 
 function startEdit(r: WatchRule | "new") {
@@ -135,10 +169,17 @@ function startEdit(r: WatchRule | "new") {
       metric: "status_code" as RuleMetric,
       target: "",
       apiId: null,
+      operator: "gte" as RuleOperator,
       threshold: 10,
-      windowRange: "1h" as Range,
+      windowRange: "15m" as RuleWindow,
       severity: "degraded" as RuleSeverity,
       notifyTeams: true,
+      channelIds: [] as string[],
+      confirmChecks: 1,
+      cooldownMinutes: 0,
+      schedule: null,
+      runbookUrl: "",
+      customMessage: "",
       enabled: true,
     });
   } else {
@@ -148,17 +189,34 @@ function startEdit(r: WatchRule | "new") {
       metric: r.metric,
       target: r.target ?? "",
       apiId: r.apiId,
+      operator: r.operator ?? "gte",
       threshold: r.threshold,
       windowRange: r.windowRange,
       severity: r.severity,
       notifyTeams: r.notifyTeams,
+      channelIds: [...(r.channelIds ?? [])],
+      confirmChecks: r.confirmChecks ?? 1,
+      cooldownMinutes: r.cooldownMinutes ?? 0,
+      schedule: r.schedule ? { ...r.schedule, days: [...r.schedule.days] } : null,
+      runbookUrl: r.runbookUrl ?? "",
+      customMessage: r.customMessage ?? "",
       enabled: r.enabled,
     });
   }
 }
 
 function applyPreset(preset: WatchRuleInput) {
-  Object.assign(form, { ...preset, target: preset.target ?? "" });
+  Object.assign(form, {
+    ...preset,
+    target: preset.target ?? "",
+    operator: preset.operator ?? "gte",
+    channelIds: [...(preset.channelIds ?? [])],
+    confirmChecks: preset.confirmChecks ?? 1,
+    cooldownMinutes: preset.cooldownMinutes ?? 0,
+    schedule: preset.schedule ?? null,
+    runbookUrl: preset.runbookUrl ?? "",
+    customMessage: preset.customMessage ?? "",
+  });
 }
 
 const invalidate = () => {
@@ -186,10 +244,17 @@ const save = useMutation({
       metric: form.metric,
       target: form.target?.trim() || null,
       apiId: form.apiId || null,
+      operator: form.operator,
       threshold: Number(form.threshold),
       windowRange: form.windowRange,
       severity: form.severity,
       notifyTeams: form.notifyTeams,
+      channelIds: form.channelIds,
+      confirmChecks: Math.max(1, Number(form.confirmChecks) || 1),
+      cooldownMinutes: Math.max(0, Number(form.cooldownMinutes) || 0),
+      schedule: form.schedule?.enabled ? form.schedule : null,
+      runbookUrl: form.runbookUrl.trim() || null,
+      customMessage: form.customMessage.trim() || null,
       enabled: form.enabled,
     };
     return editing.value && editing.value !== "new" ? admin.updateRule(editing.value.id, payload) : admin.createRule(selectedId.value, payload);
@@ -211,10 +276,17 @@ const toggleEnabled = useMutation({
       metric: r.metric,
       target: r.target,
       apiId: r.apiId,
+      operator: r.operator ?? "gte",
       threshold: r.threshold,
       windowRange: r.windowRange,
       severity: r.severity,
       notifyTeams: r.notifyTeams,
+      channelIds: r.channelIds ?? [],
+      confirmChecks: r.confirmChecks ?? 1,
+      cooldownMinutes: r.cooldownMinutes ?? 0,
+      schedule: r.schedule ?? null,
+      runbookUrl: r.runbookUrl ?? null,
+      customMessage: r.customMessage ?? null,
       enabled: !r.enabled,
     }),
   onSuccess: invalidate,
@@ -252,7 +324,7 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
       <div>
         <h2 class="text-base font-semibold text-slate-900 dark:text-white">Règles & Événements à surveiller</h2>
         <p class="text-xs text-slate-500 dark:text-slate-400">
-          Définis des événements précis à détecter (codes HTTP, routes lentes, exceptions, dépendances, déploiements Azure) avec alerte Teams.
+          Définis des événements précis à détecter (codes HTTP, routes lentes, exceptions, dépendances, déploiements Azure) avec routage multi-canaux.
         </p>
       </div>
       <div v-if="connections.length" class="flex flex-wrap items-center gap-2">
@@ -340,18 +412,29 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
         </label>
       </div>
 
-      <div class="grid gap-4 sm:grid-cols-4">
+      <div class="grid gap-4 sm:grid-cols-6">
         <label class="block text-sm font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
           {{ currentMetricMeta.targetLabel }}
           <input v-model="form.target" maxlength="120" :placeholder="currentMetricMeta.targetPlaceholder" :class="[field, 'font-mono']" />
         </label>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Seuil ({{ currentMetricMeta.unit }})
-          <input v-model.number="form.threshold" type="number" min="0" step="1" required :class="[field, 'font-mono']" />
+          Opérateur
+          <select v-model="form.operator" :class="[field, 'font-mono']">
+            <option value="gte">≥ (sup. ou égal)</option>
+            <option value="gt">&gt; (strictement sup.)</option>
+            <option value="lte">≤ (inf. ou égal)</option>
+            <option value="lt">&lt; (strictement inf.)</option>
+          </select>
         </label>
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
-          Fenêtre
+          Seuil ({{ currentMetricMeta.unit }})
+          <input v-model.number="form.threshold" type="number" min="0" :step="currentMetricMeta.step ?? '1'" required :class="[field, 'font-mono']" />
+        </label>
+        <label class="block text-sm font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
+          Fenêtre d'évaluation
           <select v-model="form.windowRange" :class="field">
+            <option value="5m">5 min (réactif · éval. 1 min)</option>
+            <option value="15m">15 min (réactif · éval. 1 min)</option>
             <option value="1h">1 heure</option>
             <option value="6h">6 heures</option>
             <option value="24h">24 heures</option>
@@ -359,6 +442,28 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
           </select>
         </label>
       </div>
+
+      <div class="grid gap-4 sm:grid-cols-4">
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Confirmations consécutives
+          <input v-model.number="form.confirmChecks" type="number" min="1" max="10" :class="[field, 'font-mono text-xs']" />
+        </label>
+        <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+          Cooldown entre alertes (min)
+          <input v-model.number="form.cooldownMinutes" type="number" min="0" max="1440" placeholder="0" :class="[field, 'font-mono text-xs']" />
+        </label>
+        <label class="block text-xs font-medium text-slate-700 sm:col-span-2 dark:text-slate-300">
+          Lien Runbook (optionnel)
+          <input v-model="form.runbookUrl" type="url" maxlength="512" placeholder="https://wiki.exemple.fr/runbooks/..." class="input-surface mt-1 w-full px-3 py-1.5 text-xs" />
+        </label>
+      </div>
+
+      <label class="block text-xs font-medium text-slate-700 dark:text-slate-300">
+        Consigne / Message personnalisé (optionnel)
+        <input v-model="form.customMessage" maxlength="300" placeholder="Ex : Vérifier les quotas partenaire ou basculer le slot." class="input-surface mt-1 w-full px-3 py-1.5 text-xs" />
+      </label>
+
+      <AlertScheduleConfig v-model="form.schedule" />
 
       <div class="flex flex-wrap items-center gap-6">
         <label class="flex items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -370,12 +475,29 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
           </select>
         </label>
         <label class="flex items-center gap-2 text-sm">
-          <input v-model="form.notifyTeams" type="checkbox" /> Notifier sur Teams au déclenchement
+          <input v-model="form.notifyTeams" type="checkbox" /> Envoyer une notification (déclenchement &amp; rétablissement)
         </label>
         <label class="flex items-center gap-2 text-sm">
           <input v-model="form.enabled" type="checkbox" /> Règle active
         </label>
       </div>
+
+      <fieldset v-if="form.notifyTeams && (channelsQ.data.value?.length ?? 0) > 0" class="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+        <legend class="px-1 text-xs font-medium text-slate-600 dark:text-slate-300">
+          Canaux ciblés <span class="font-normal text-slate-400">(aucun coché = routage automatique selon la gravité &amp; l'API)</span>
+        </legend>
+        <div class="mt-1 flex flex-wrap gap-2">
+          <label
+            v-for="ch in channelsQ.data.value"
+            :key="ch.id"
+            class="flex items-center gap-1.5 rounded-md border border-slate-300 px-2 py-1 text-xs dark:border-slate-700"
+          >
+            <input v-model="form.channelIds" type="checkbox" :value="ch.id" />
+            <span>{{ ch.name }}</span>
+            <span class="text-[10px] uppercase text-slate-400">{{ ch.kind }}</span>
+          </label>
+        </div>
+      </fieldset>
 
       <p v-if="formError" class="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950/60 dark:text-red-300">{{ formError }}</p>
 
@@ -453,8 +575,22 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
         <p class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
           Critère : <code class="font-mono">{{ r.metric }}</code>
           <template v-if="r.target"> · cible <code class="font-mono text-slate-700 dark:text-slate-300">{{ r.target }}</code></template>
-          · seuil <strong class="tabular-nums">{{ r.threshold }}</strong> sur <strong>{{ r.windowRange }}</strong>
-          · {{ r.notifyTeams ? "alerte Teams active" : "sans alerte Teams" }}
+          · {{ OP_LABELS[r.operator ?? "gte"] }} <strong class="tabular-nums">{{ r.threshold }}</strong> sur <strong>{{ r.windowRange }}</strong>
+          <template v-if="r.confirmChecks > 1"> · {{ r.confirmChecks }}× confirm.</template>
+          <template v-if="r.cooldownMinutes > 0"> · cooldown {{ r.cooldownMinutes }}m</template>
+          <template v-if="r.schedule?.enabled"> · plage {{ r.schedule.startTime }}–{{ r.schedule.endTime }}</template>
+          ·
+          <template v-if="!r.notifyTeams">sans notification</template>
+          <template v-else-if="r.channelIds?.length">
+            canaux :
+            <span v-for="(cid, idx) in r.channelIds" :key="cid">
+              {{ idx > 0 ? ", " : "" }}{{ channelMap.get(cid)?.name ?? cid }}
+            </span>
+          </template>
+          <template v-else>notification auto</template>
+          <template v-if="r.runbookUrl">
+            · <a :href="r.runbookUrl" target="_blank" rel="noopener noreferrer" class="text-sky-600 hover:underline dark:text-sky-400">Runbook</a>
+          </template>
         </p>
 
         <!-- Résultat du test en direct ou de la dernière évaluation -->

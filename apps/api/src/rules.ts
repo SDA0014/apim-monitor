@@ -1,12 +1,24 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { Range } from "./types.js";
+import type { AlertSchedule } from "./schedule.js";
+import type { RuleWindow } from "./types.js";
 
 export type RuleFamily = "apim" | "backend" | "activity";
+export type RuleOperator = "gte" | "gt" | "lte" | "lt";
 export type RuleMetric =
   | "status_code"
+  | "status_code_rate"
   | "operation_errors"
+  | "operation_error_rate"
   | "operation_latency"
+  | "api_error_rate"
+  | "api_availability"
+  | "api_latency_p95"
+  | "api_latency_p99"
+  | "api_requests"
+  | "consumer_errors"
+  | "consumer_throttling"
+  | "consumer_auth_errors"
   | "exception_type"
   | "dependency_failures"
   | "dependency_latency"
@@ -17,7 +29,21 @@ export type RuleMetric =
 export type RuleSeverity = "info" | "degraded" | "down";
 
 export const FAMILY_METRICS: Record<RuleFamily, readonly RuleMetric[]> = {
-  apim: ["status_code", "operation_errors", "operation_latency"],
+  apim: [
+    "status_code",
+    "status_code_rate",
+    "operation_errors",
+    "operation_error_rate",
+    "operation_latency",
+    "api_error_rate",
+    "api_availability",
+    "api_latency_p95",
+    "api_latency_p99",
+    "api_requests",
+    "consumer_errors",
+    "consumer_throttling",
+    "consumer_auth_errors",
+  ],
   backend: ["exception_type", "dependency_failures", "dependency_latency", "host_restarts"],
   activity: ["change_kind", "failed_change", "azure_operation"],
 };
@@ -30,10 +56,18 @@ export type WatchRuleDto = {
   metric: RuleMetric;
   target: string | null;
   apiId: string | null;
+  operator: RuleOperator;
   threshold: number;
-  windowRange: Range;
+  windowRange: RuleWindow;
   severity: RuleSeverity;
   notifyTeams: boolean;
+  channelIds: string[];
+  confirmChecks: number;
+  cooldownMinutes: number;
+  lastTriggeredAt: string | null;
+  schedule: AlertSchedule | null;
+  runbookUrl: string | null;
+  customMessage: string | null;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -46,10 +80,17 @@ export type WatchRuleInput = {
   metric: RuleMetric;
   target?: string | null;
   apiId?: string | null;
+  operator?: RuleOperator;
   threshold: number;
-  windowRange: Range;
+  windowRange: RuleWindow;
   severity: RuleSeverity;
   notifyTeams: boolean;
+  channelIds?: string[];
+  confirmChecks?: number;
+  cooldownMinutes?: number;
+  schedule?: AlertSchedule | null;
+  runbookUrl?: string | null;
+  customMessage?: string | null;
   enabled: boolean;
 };
 
@@ -80,10 +121,18 @@ type RuleRow = {
   metric: RuleMetric;
   target: string | null;
   api_id: string | null;
+  operator: RuleOperator | null;
   threshold: number;
-  window_range: Range;
+  window_range: RuleWindow;
   severity: RuleSeverity;
   notify_teams: number;
+  channel_ids: string | null;
+  confirm_checks: number | null;
+  cooldown_minutes: number | null;
+  last_triggered_at: string | null;
+  schedule_json: string | null;
+  runbook_url: string | null;
+  custom_message: string | null;
   enabled: number;
   created_at: string;
   updated_at: string;
@@ -105,6 +154,15 @@ type EventRow = {
   triggered_at: string;
 };
 
+function parseJson<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 const toDto = (r: RuleRow): WatchRuleDto => ({
   id: r.id,
   connectionId: r.connection_id,
@@ -113,10 +171,18 @@ const toDto = (r: RuleRow): WatchRuleDto => ({
   metric: r.metric,
   target: r.target,
   apiId: r.api_id,
+  operator: r.operator ?? "gte",
   threshold: r.threshold,
   windowRange: r.window_range,
   severity: r.severity,
   notifyTeams: r.notify_teams === 1,
+  channelIds: parseJson<string[]>(r.channel_ids, []),
+  confirmChecks: Math.max(1, r.confirm_checks ?? 1),
+  cooldownMinutes: Math.max(0, r.cooldown_minutes ?? 0),
+  lastTriggeredAt: r.last_triggered_at ?? null,
+  schedule: parseJson<AlertSchedule | null>(r.schedule_json, null),
+  runbookUrl: r.runbook_url ?? null,
+  customMessage: r.custom_message ?? null,
   enabled: r.enabled === 1,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -163,8 +229,8 @@ export class WatchRuleRepo {
     this.db
       .prepare(
         `INSERT INTO watch_rules
-          (id, connection_id, name, family, metric, target, api_id, threshold, window_range, severity, notify_teams, enabled, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (id, connection_id, name, family, metric, target, api_id, operator, threshold, window_range, severity, notify_teams, channel_ids, confirm_checks, cooldown_minutes, schedule_json, runbook_url, custom_message, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -174,10 +240,17 @@ export class WatchRuleRepo {
         input.metric,
         input.target?.trim() || null,
         input.apiId?.trim() || null,
+        input.operator ?? "gte",
         input.threshold,
         input.windowRange,
         input.severity,
         input.notifyTeams ? 1 : 0,
+        JSON.stringify(input.channelIds ?? []),
+        Math.max(1, input.confirmChecks ?? 1),
+        Math.max(0, input.cooldownMinutes ?? 0),
+        input.schedule ? JSON.stringify(input.schedule) : null,
+        input.runbookUrl?.trim() || null,
+        input.customMessage?.trim() || null,
         input.enabled ? 1 : 0,
         now,
         now,
@@ -189,7 +262,9 @@ export class WatchRuleRepo {
     const res = this.db
       .prepare(
         `UPDATE watch_rules
-         SET name = ?, family = ?, metric = ?, target = ?, api_id = ?, threshold = ?, window_range = ?, severity = ?, notify_teams = ?, enabled = ?, updated_at = ?
+         SET name = ?, family = ?, metric = ?, target = ?, api_id = ?, operator = ?, threshold = ?, window_range = ?, severity = ?,
+             notify_teams = ?, channel_ids = ?, confirm_checks = ?, cooldown_minutes = ?, schedule_json = ?, runbook_url = ?, custom_message = ?,
+             enabled = ?, updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -198,10 +273,17 @@ export class WatchRuleRepo {
         input.metric,
         input.target?.trim() || null,
         input.apiId?.trim() || null,
+        input.operator ?? "gte",
         input.threshold,
         input.windowRange,
         input.severity,
         input.notifyTeams ? 1 : 0,
+        JSON.stringify(input.channelIds ?? []),
+        Math.max(1, input.confirmChecks ?? 1),
+        Math.max(0, input.cooldownMinutes ?? 0),
+        input.schedule ? JSON.stringify(input.schedule) : null,
+        input.runbookUrl?.trim() || null,
+        input.customMessage?.trim() || null,
         input.enabled ? 1 : 0,
         new Date().toISOString(),
         id,
@@ -217,6 +299,10 @@ export class WatchRuleRepo {
     this.db
       .prepare("UPDATE watch_rules SET last_eval_at = ?, last_triggered = ?, last_value = ?, last_summary = ? WHERE id = ?")
       .run(new Date().toISOString(), res.triggered ? 1 : 0, res.value, res.summary.slice(0, 300), id);
+  }
+
+  recordTriggeredAt(id: string, atIso = new Date().toISOString()) {
+    this.db.prepare("UPDATE watch_rules SET last_triggered_at = ? WHERE id = ?").run(atIso, id);
   }
 
   recordEvent(rule: WatchRuleDto, res: RuleEvalResult): RuleEventDto {

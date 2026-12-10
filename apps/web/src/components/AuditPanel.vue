@@ -43,6 +43,9 @@ const CATEGORIES: { id: AuditCategory | "all"; label: string }[] = [
   { id: "connection", label: "Sources Azure" },
   { id: "function_app", label: "Function Apps" },
   { id: "channel", label: "Canaux" },
+  { id: "incident", label: "Incidents" },
+  { id: "probe", label: "Sondes" },
+  { id: "status_share", label: "Pages de statut" },
 ];
 
 const CAT_BADGE: Record<AuditCategory, { label: string; cls: string }> = {
@@ -55,6 +58,9 @@ const CAT_BADGE: Record<AuditCategory, { label: string; cls: string }> = {
   connection: { label: "Connexion", cls: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300" },
   function_app: { label: "Function App", cls: "bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300" },
   channel: { label: "Canal alerte", cls: "bg-cyan-100 text-cyan-800 dark:bg-cyan-950/70 dark:text-cyan-300" },
+  incident: { label: "Incident", cls: "bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300" },
+  probe: { label: "Sonde", cls: "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300" },
+  status_share: { label: "Page de statut", cls: "bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-950/70 dark:text-fuchsia-300" },
 };
 
 const items = computed(() => auditQ.data.value?.items ?? []);

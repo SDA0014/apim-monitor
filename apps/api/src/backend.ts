@@ -1,8 +1,8 @@
 import { RANGE_KQL } from "./ranges.js";
-import type { DependencySummary, FunctionAppBackend, HostEvent, Range } from "./types.js";
+import type { DependencySummary, FunctionAppBackend, HostEvent, RuleWindow } from "./types.js";
 
 // Requêtes sur la ressource Application Insights d'une Function App (tables classiques: requests, exceptions, dependencies, traces).
-export function backendQueries(range: Range) {
+export function backendQueries(range: RuleWindow) {
   const { ago: A, bin: B } = RANGE_KQL[range];
   return {
     summary: `requests | where timestamp > ago(${A})
