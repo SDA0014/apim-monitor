@@ -4,6 +4,8 @@ import { RouterView, useRoute } from "vue-router";
 import AlertBanner from "./components/AlertBanner.vue";
 import AppHeader from "./components/layout/AppHeader.vue";
 import CommandPalette from "./components/layout/CommandPalette.vue";
+import ErrorToasts from "./components/layout/ErrorToasts.vue";
+import ErrorBoundary from "./components/ui/ErrorBoundary.vue";
 import { tvFullscreen } from "./lib/shell";
 
 const route = useRoute();
@@ -12,7 +14,9 @@ const isStandaloneRoute = computed(() => route.name === "login" || route.name ==
 
 <template>
   <template v-if="isStandaloneRoute">
-    <RouterView />
+    <ErrorBoundary>
+      <RouterView />
+    </ErrorBoundary>
   </template>
 
   <template v-else>
@@ -28,9 +32,13 @@ const isStandaloneRoute = computed(() => route.name === "login" || route.name ==
       <AppHeader />
     </div>
     <main id="main" tabindex="-1" class="mx-auto max-w-7xl px-4 py-6 focus:outline-none sm:px-6 lg:px-8">
-      <RouterView />
+      <ErrorBoundary>
+        <RouterView />
+      </ErrorBoundary>
     </main>
 
     <CommandPalette />
   </template>
+
+  <ErrorToasts />
 </template>
