@@ -17,12 +17,13 @@ import { assertAllowedChannelUrl, assertValidFreshserviceDomain, PAGERDUTY_EVENT
 import { runSyntheticProbe, type SyntheticProbeRepo } from "../probes.js";
 import type { StatusShareRepo } from "../rollups.js";
 import { evaluateRule } from "../ruleEngine.js";
-import { FAMILY_METRICS, type RuleMetric, type WatchRuleRepo } from "../rules.js";
+import { FAMILY_METRICS, type RuleMetric, type WatchRuleInput, type WatchRuleRepo } from "../rules.js";
 import type { MetricsRegistry } from "../services/registry.js";
 import { createRateLimiter } from "../rateLimit.js";
 import { validateAlertSchedule } from "../schedule.js";
 import { validateSmtpConfig } from "../smtp.js";
 import { buildTeamsPreview, normalizeTeamsConfig, parseMention } from "../teamsCard.js";
+import { CONFIG_FORMAT, CONFIG_SECTIONS, CONFIG_VERSION, type ConfigExport, type ConfigTransfer } from "../configTransfer.js";
 import { buildFreshservicePreview, CUSTOM_FIELD_KEY_RE, MAX_CUSTOM_FIELDS, normalizeFsCustomization } from "../freshserviceCustom.js";
 import type { SsoSettingsRepo } from "../ssoSettings.js";
 import type { ThresholdRepo } from "../thresholds.js";
@@ -258,6 +259,8 @@ const channelSchema = z.object({
   connectionFilter: z.array(z.string().max(64)).max(50).default([]).transform((a) => [...new Set(a)]),
   apiFilter: z.array(z.string().regex(/^[\w.\-]{1,128}$/)).max(50).default([]).transform((a) => [...new Set(a)]),
   schedule: scheduleSchema,
+  // Regrouper les alertes simultanées à partir de N API (0 = désactivé).
+  groupThreshold: z.coerce.number().int().min(0).max(50).refine((n) => n === 0 || n >= 2, "Regroupement : 0 (désactivé) ou au moins 2 API").optional(),
   email: z
     .object({
       smtpHost: z.string().trim().min(1).max(255),
@@ -452,11 +455,38 @@ const thresholdsSchema = z
     resolveChecks: z.number().int().min(1).max(20).nullable().optional().default(null),
     runbookUrl: runbookUrlSchema,
     customMessage: z.string().trim().max(300).nullable().optional(),
+    dynamicBaseline: z.boolean().optional().default(false),
+    dynamicFactor: z.number().min(1.2).max(20).optional().default(3),
+    dynamicMinP95Ms: z.number().int().min(0).max(60_000).optional().default(300),
   })
   .refine((v) => v.degradedErrorRate < v.downErrorRate, {
     message: "Le seuil dégradé doit être inférieur au seuil de panne",
     path: ["degradedErrorRate"],
   });
+
+// Sonde synthétique (formulaire et import de configuration).
+const probeSchema = z.object({
+  apiId: z.string().trim().regex(/^[\w.\-]{1,128}$/, "Identifiant API invalide"),
+  name: z.string().trim().min(1).max(80),
+  url: z.string().trim().url("URL de sonde invalide").max(512),
+  method: z.enum(["GET", "HEAD", "POST"]).default("GET"),
+  headers: z.record(headerNameSchema, z.string().max(512)).optional(),
+  clearHeaders: z.boolean().optional(),
+  expectedStatus: z.coerce.number().int().min(100).max(599).default(200),
+  maxLatencyMs: z.coerce.number().int().min(50).max(60_000).default(3000),
+  intervalSeconds: z.coerce.number().int().min(30).max(3600).default(60),
+  timeoutMs: z.coerce.number().int().min(500).max(30_000).default(5000),
+  enabled: z.boolean().default(true),
+});
+
+// Utilisateur importé depuis un fichier de configuration.
+const importUserSchema = z.object({
+  email: z.string().trim().email().max(160),
+  displayName: z.string().trim().min(1).max(120),
+  role: z.enum(["admin", "operator", "viewer"]),
+  allowedConnections: z.array(z.string().max(64)).max(50).optional().default([]),
+  active: z.boolean().optional().default(true),
+});
 
 const ruleSchema = z
   .object({
@@ -521,9 +551,10 @@ export async function adminRoutes(
     users?: UserRepo;
     ssoSettings?: SsoSettingsRepo;
     audit?: AuditRepo;
+    configTransfer?: ConfigTransfer;
   },
 ) {
-  const { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, incidents, probes, statusShares, users, ssoSettings, audit } = opts;
+  const { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, incidents, probes, statusShares, users, ssoSettings, audit, configTransfer } = opts;
   const idOf = (req: FastifyRequest) => z.object({ id: z.string().max(64) }).parse(req.params).id;
 
   // Permet à l'interface de savoir comment l'accès est protégé (SSO Microsoft/Entra, démo, jeton, ou ouvert en dev).
@@ -1320,6 +1351,89 @@ export async function adminRoutes(
       return reply.code(204).send();
     });
 
+    // --- Export / import de la configuration (sans secrets) ---
+    if (configTransfer) {
+      secured.get("/api/admin/config/export", { preHandler: requirePerm("users:manage") }, async (req, reply) => {
+        const data = configTransfer.export();
+        logAction(req, {
+          audit,
+          users,
+          ssoSettings,
+          category: "config",
+          action: "config.export",
+          targetType: "config",
+          summary: `Export de la configuration (${data.rules.length} règles, ${data.channels.length} canaux, ${data.users.length} utilisateurs)`,
+        });
+        const stamp = data.exportedAt.slice(0, 16).replace(/[:T]/g, "-");
+        return reply
+          .header("content-type", "application/json; charset=utf-8")
+          .header("content-disposition", `attachment; filename="apim-monitor-config-${stamp}.json"`)
+          .send(JSON.stringify(data, null, 2));
+      });
+
+      const importBodySchema = z.object({
+        config: z
+          .object({
+            format: z.literal(CONFIG_FORMAT, { message: "Ce fichier n'est pas un export de configuration APIM Monitor" }),
+            version: z.literal(CONFIG_VERSION, { message: "Version de fichier non prise en charge" }),
+            connections: z.array(z.object({ id: z.string().max(64), name: z.string().max(200), kind: z.string().max(20) })).max(200),
+            channels: z.array(z.record(z.string(), z.unknown())).max(500).optional().default([]),
+            thresholds: z
+              .array(
+                z.object({
+                  connectionId: z.string().max(64),
+                  connection: z.record(z.string(), z.unknown()).nullable(),
+                  apis: z.array(z.object({ apiId: z.string().regex(/^[\w.\-]{1,128}$/), thresholds: z.record(z.string(), z.unknown()) })).max(2000),
+                }),
+              )
+              .max(200)
+              .optional()
+              .default([]),
+            functionApps: z.array(z.object({ connectionId: z.string().max(64) }).passthrough()).max(2000).optional().default([]),
+            probes: z.array(z.object({ connectionId: z.string().max(64), headerKeys: z.array(z.string().max(100)).max(50).optional() }).passthrough()).max(2000).optional().default([]),
+            rules: z.array(z.object({ connectionId: z.string().max(64), channelNames: z.array(z.string().max(60)).max(50).optional() }).passthrough()).max(5000).optional().default([]),
+            maintenances: z.array(z.object({ connectionId: z.string().max(64) }).passthrough()).max(2000).optional().default([]),
+            users: z.array(z.record(z.string(), z.unknown())).max(2000).optional().default([]),
+          })
+          .passthrough(),
+        sections: z.array(z.enum(CONFIG_SECTIONS)).min(1, "Choisissez au moins une section à importer"),
+        connectionMap: z.record(z.string().max(64), z.string().max(64)).optional().default({}),
+        dryRun: z.boolean().default(true),
+      });
+
+      // L'aperçu (dryRun) exécute tout puis annule : il montre exactement ce que ferait l'import.
+      secured.post(
+        "/api/admin/config/import",
+        { preHandler: requirePerm("users:manage"), bodyLimit: 5 * 1024 * 1024 },
+        async (req) => {
+          const body = importBodySchema.parse(req.body);
+          const report = configTransfer.import(body.config as unknown as ConfigExport, body, {
+            channel: (x) => channelSchema.parse(x) as ChannelInput,
+            thresholds: (x) => thresholdsSchema.parse(x),
+            functionApp: (x) => functionAppSchema.parse(x),
+            probe: (x) => probeSchema.parse(x),
+            rule: (x) => ruleSchema.parse(x) as WatchRuleInput,
+            maintenance: (x) => maintenanceSchema.parse(x),
+            user: (x) => importUserSchema.parse(x),
+          });
+          if (!body.dryRun) {
+            const total = Object.values(report.sections).reduce((n, s) => n + s.created + s.updated, 0);
+            logAction(req, {
+              audit,
+              users,
+              ssoSettings,
+              category: "config",
+              action: "config.import",
+              targetType: "config",
+              summary: `Import de la configuration (${total} élément(s) créés ou mis à jour, sections : ${body.sections.join(", ")})`,
+              meta: { sections: body.sections, report: report.sections },
+            });
+          }
+          return report;
+        },
+      );
+    }
+
     // --- Gestion des utilisateurs et des droits (Admin uniquement) ---
     if (users) {
       const userCreateSchema = z.object({
@@ -1552,19 +1666,6 @@ export async function adminRoutes(
 
     // --- Sondes synthétiques (Health Checks actifs) ---
     if (probes) {
-      const probeSchema = z.object({
-        apiId: z.string().trim().regex(/^[\w.\-]{1,128}$/, "Identifiant API invalide"),
-        name: z.string().trim().min(1).max(80),
-        url: z.string().trim().url("URL de sonde invalide").max(512),
-        method: z.enum(["GET", "HEAD", "POST"]).default("GET"),
-        headers: z.record(headerNameSchema, z.string().max(512)).optional(),
-        clearHeaders: z.boolean().optional(),
-        expectedStatus: z.coerce.number().int().min(100).max(599).default(200),
-        maxLatencyMs: z.coerce.number().int().min(50).max(60_000).default(3000),
-        intervalSeconds: z.coerce.number().int().min(30).max(3600).default(60),
-        timeoutMs: z.coerce.number().int().min(500).max(30_000).default(5000),
-        enabled: z.boolean().default(true),
-      });
 
       secured.get("/api/admin/connections/:id/probes", async (req) => {
         const id = idOf(req);

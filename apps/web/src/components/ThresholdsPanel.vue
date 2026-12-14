@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import HelpLink from "./ui/HelpLink.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { reactive, ref, watch } from "vue";
 import { admin, api } from "../lib/api";
 import type { AdminConnection } from "../types";
 import AllowedIpsConfig from "./AllowedIpsConfig.vue";
+import DynamicBaselineConfig from "./DynamicBaselineConfig.vue";
 import HttpCodesConfig from "./HttpCodesConfig.vue";
 
 const props = defineProps<{ connections: AdminConnection[] }>();
@@ -43,6 +45,9 @@ const form = reactive({
   resolveChecks: null as number | null,
   runbookUrl: "",
   customMessage: "",
+  dynamicBaseline: false,
+  dynamicFactor: 3,
+  dynamicMinP95Ms: 300,
 });
 
 const savedMsg = ref("");
@@ -69,6 +74,9 @@ watch(
     form.resolveChecks = t.resolveChecks ?? null;
     form.runbookUrl = t.runbookUrl ?? "";
     form.customMessage = t.customMessage ?? "";
+    form.dynamicBaseline = t.dynamicBaseline === true;
+    form.dynamicFactor = t.dynamicFactor ?? 3;
+    form.dynamicMinP95Ms = t.dynamicMinP95Ms ?? 300;
   },
   { immediate: true },
 );
@@ -104,6 +112,9 @@ const save = useMutation({
       resolveChecks: form.resolveChecks || null,
       runbookUrl: form.runbookUrl.trim() || null,
       customMessage: form.customMessage.trim() || null,
+      dynamicBaseline: form.dynamicBaseline,
+      dynamicFactor: Number(form.dynamicFactor) || 3,
+      dynamicMinP95Ms: Math.round(Number(form.dynamicMinP95Ms) || 0),
     }),
   onSuccess: () => {
     errorMsg.value = "";
@@ -136,7 +147,10 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
   <section class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-base font-semibold text-slate-900 dark:text-white">Seuils de santé & Objectif SLO</h2>
+        <h2 class="flex items-center gap-2 text-base font-semibold text-slate-900 dark:text-white">
+          Seuils de santé & Objectif SLO
+          <HelpLink doc="administration" anchor="3-seuils--slo" label="seuils et SLO" />
+        </h2>
         <p class="text-xs text-slate-500 dark:text-slate-400">
           Personnalise les règles qui déclenchent les états Dégradée / En panne et l'objectif de disponibilité affiché sur la Vue d'ensemble.
         </p>
@@ -191,6 +205,12 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm font-mono";
       </div>
 
       <HttpCodesConfig v-model:error-codes="form.errorCodes" v-model:ignored-codes="form.ignoredCodes" />
+
+      <DynamicBaselineConfig
+        v-model:enabled="form.dynamicBaseline"
+        v-model:factor="form.dynamicFactor"
+        v-model:min-p95-ms="form.dynamicMinP95Ms"
+      />
 
       <AllowedIpsConfig v-model:allowed-ips="form.allowedIps" />
 

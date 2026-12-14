@@ -75,6 +75,8 @@ export class LogAnalyticsService implements MetricsService {
     private activityWorkspaceId: string | null = null,
     private getThresholds: (apiId?: string) => HealthThresholds = () => DEFAULT_THRESHOLDS,
     private listApiIpOverrides: () => { apiId: string; allowedIps: string[] }[] = () => [],
+    // Vrai si les seuils dynamiques sont activés sur la connexion ou une de ses API.
+    private hasDynamicBaseline: () => boolean = () => false,
   ) {
     this.client = new LogsQueryClient(credential);
   }
@@ -118,6 +120,26 @@ export class LogAnalyticsService implements MetricsService {
     const sparkBin = SPARK_BIN[range];
     const ipExpr = kqlPerApiIpAllowedExpr(this.getThresholds().allowedIps ?? [], this.listApiIpOverrides());
     const ipFilter = ipExpr ? `| where ${ipExpr}` : "";
+
+    // Référence des seuils dynamiques : même heure (fenêtre d'1 h) la veille et il y a 7 jours.
+    // Requêtes lancées seulement si l'option est active quelque part ; une erreur = seuils fixes.
+    const REF_WINDOW = `TimeGenerated between (ago(${24 * 60 + 30}m) .. ago(${24 * 60 - 30}m)) or TimeGenerated between (ago(${7 * 24 * 60 + 30}m) .. ago(${7 * 24 * 60 - 30}m))`;
+    const referencePromise: Promise<[unknown[], unknown[]]> = this.hasDynamicBaseline()
+      ? Promise.all([
+          this.query(`
+            ApiManagementGatewayLogs
+            | where ${REF_WINDOW}
+            ${NORM}
+            ${ipFilter}
+            | summarize requests = count(), p95 = percentile(todouble(TotalTime), 95) by ApiId`),
+          this.query(`
+            ApiManagementGatewayLogs
+            | where ${REF_WINDOW}
+            ${NORM}
+            ${ipFilter}
+            | summarize n = count() by ApiId, ResponseCode`),
+        ]).catch((): [unknown[], unknown[]] => [[], []])
+      : Promise.resolve([[], []]);
 
     const [rows, codeRows, recentRows, recentCodeRows, recentOpRows, sparkRows] = await Promise.all([
       this.query(`
@@ -212,12 +234,25 @@ export class LogAnalyticsService implements MetricsService {
       apiOps.set(op, cur);
     }
 
+    const [refRows, refCodeRows] = await referencePromise;
+    const referenceByApi = new Map<string, { requests: number; errors: number; p95Ms: number }>();
+    for (const r of refRows) {
+      const [apiId, requests, p95] = r as [string, number, number | null];
+      referenceByApi.set(apiId, { requests: num(requests), errors: 0, p95Ms: Math.round(num(p95 ?? 0)) });
+    }
+    for (const r of refCodeRows) {
+      const [apiId, code, count] = r as [string, number, number];
+      const ref = referenceByApi.get(apiId);
+      if (ref && isErrorCode(num(code), this.getThresholds(apiId))) ref.errors += num(count);
+    }
+
     const health = new Map(
       recentRows.map((r) => {
         const [apiId, requests, p95, baselineRequests] = r as [string, number, number | null, number];
         const errors = recentErrorsByApi.get(apiId) ?? 0;
         const operations = [...(opsByApi.get(apiId)?.values() ?? [])];
-        const res = computeHealth({ requests, errors, p95Ms: Math.round(p95 ?? 0), baselineRequests, operations }, this.getThresholds(apiId));
+        const reference = referenceByApi.get(apiId);
+        const res = computeHealth({ requests, errors, p95Ms: Math.round(p95 ?? 0), baselineRequests, operations, reference }, this.getThresholds(apiId));
         const trafficDelta = baselineRequests >= MIN_BASELINE_REQUESTS ? (requests - baselineRequests) / baselineRequests : null;
         return [apiId, { ...res, trafficDelta }] as const;
       }),

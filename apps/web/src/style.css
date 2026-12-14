@@ -49,3 +49,31 @@
 .input-surface {
   @apply rounded-lg border border-slate-300 bg-white text-slate-900 placeholder:text-slate-400 transition-colors hover:border-slate-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-500 dark:hover:border-slate-600;
 }
+
+/* Centre d'aide : mise en forme des guides Markdown. */
+.help-content {
+  @apply text-sm leading-relaxed text-slate-700 dark:text-slate-300;
+}
+.help-content :where(h1, h2, h3, h4) {
+  @apply font-semibold tracking-tight text-slate-900 dark:text-white;
+  scroll-margin-top: 9rem; /* en-tête fixe */
+}
+.help-content h1 { @apply mb-4 text-2xl; }
+.help-content h2 { @apply mt-10 mb-3 border-b border-slate-200 pb-1.5 text-lg dark:border-slate-800; }
+.help-content h3 { @apply mt-7 mb-2 text-base; }
+.help-content h4 { @apply mt-5 mb-2 text-sm; }
+.help-content p { @apply my-3; }
+.help-content :where(ul, ol) { @apply my-3 space-y-1 pl-6; }
+.help-content ul { @apply list-disc; }
+.help-content ol { @apply list-decimal; }
+.help-content a { @apply font-medium text-sky-700 underline-offset-2 hover:underline dark:text-sky-400; }
+.help-content strong { @apply font-semibold text-slate-900 dark:text-white; }
+.help-content code { @apply rounded bg-slate-100 px-1 py-0.5 font-mono text-[0.85em] text-slate-800 dark:bg-slate-800 dark:text-slate-200; }
+.help-content pre { @apply my-4 overflow-x-auto rounded-lg bg-slate-950 p-4 text-xs leading-relaxed text-slate-200; }
+.help-content pre code { @apply bg-transparent p-0 text-inherit; }
+.help-content blockquote { @apply my-4 rounded-r-lg border-l-4 border-sky-400 bg-sky-50 px-4 py-2 text-slate-700 dark:bg-sky-950/40 dark:text-slate-300; }
+.help-content table { @apply my-4 block w-full overflow-x-auto text-left text-xs; }
+.help-content th { @apply border-b border-slate-200 bg-slate-50 px-3 py-2 font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-950/50 dark:text-slate-200; }
+.help-content td { @apply border-b border-slate-100 px-3 py-2 align-top dark:border-slate-800; }
+.help-content hr { @apply my-6 border-slate-200 dark:border-slate-800; }
+.help-content input[type="checkbox"] { @apply mr-1.5 align-middle; }

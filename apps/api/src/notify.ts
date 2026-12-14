@@ -18,6 +18,16 @@ import { isWithinSchedule } from "./schedule.js";
 import { sendSmtpEmail, type EmailMessage } from "./smtp.js";
 import { changeVars, customizeTeamsCard, incidentVars, ruleVars } from "./teamsCard.js";
 import { fsEscalationLevel, fsIncidentTicket, fsIncidentWebhook, fsRuleTicket, fsRuleWebhook } from "./freshserviceCustom.js";
+import {
+  buildDiscordGroupPayload,
+  buildEmailGroup,
+  buildFreshserviceGroupTicket,
+  buildSlackGroupPayload,
+  groupTitle,
+  planDelivery,
+  teamsGroupCard,
+  type IncidentGroup,
+} from "./alertGroup.js";
 import type { ChangeEvent } from "./types.js";
 
 export type NotifyEvent = {
@@ -46,6 +56,8 @@ export type RuleNotice = {
 
 export interface Notifier {
   notify(event: NotifyEvent): Promise<void>;
+  /** Événements d'un même passage du moteur : permet de regrouper les alertes simultanées. */
+  notifyBatch?(events: NotifyEvent[]): Promise<void>;
   notifyChange(notice: ChangeNotice): Promise<void>;
   notifyRule?(notice: RuleNotice): Promise<void>;
 }
@@ -768,7 +780,7 @@ export function buildFreshserviceRuleWebhookPayload(n: RuleNotice, publicUrl: st
 
 // --- Payloads E-mail (HTML + Texte) ---------------------------------------------------------
 
-function renderEmailHtml(opts: {
+export function renderEmailHtml(opts: {
   badgeText: string;
   badgeColor: string;
   title: string;
@@ -1058,8 +1070,15 @@ export class TeamsNotifier implements Notifier {
   ) {}
 
   async notify(ev: NotifyEvent): Promise<void> {
+    await this.notifyBatch([ev]);
+  }
+
+  // Pour chaque canal : on garde les événements qu'il accepte, puis on regroupe ceux qui dépassent
+  // son seuil (un seul message), le reste part en messages individuels comme avant.
+  async notifyBatch(events: NotifyEvent[]): Promise<void> {
+    if (!events.length) return;
     const now = new Date();
-    const targets = this.channels.listEnabled().filter(({ channel }) => {
+    const accepts = (channel: ChannelDto, ev: NotifyEvent) => {
       if (!channel.notifyIncidents) return false;
       if (ev.type === "resolved" && !channel.notifyRecovery) return false;
       if (!matches(channel.minSeverity, ev.health)) return false;
@@ -1067,13 +1086,91 @@ export class TeamsNotifier implements Notifier {
       if (!matchesApiFilter(channel, ev.apiId)) return false;
       if (ev.type !== "resolved" && !isWithinSchedule(channel.schedule, now, ev.health)) return false;
       return true;
-    });
+    };
 
     await Promise.all(
-      targets.map((target) =>
-        this.deliverIncident(target, ev, true, `Incident ${ev.type} · ${ev.apiId === CONNECTION_SCOPE ? ev.connectionName : ev.apiId}`),
-      ),
+      this.channels.listEnabled().map(async (target) => {
+        const accepted = events.filter((ev) => accepts(target.channel, ev));
+        if (!accepted.length) return;
+        const { groups, singles } = planDelivery(target.channel, accepted);
+        // Séquentiel par canal : l'ordre des messages reste lisible et on ne mitraille pas le webhook.
+        for (const g of groups) await this.deliverGroup(target, g);
+        for (const ev of singles) {
+          await this.deliverIncident(target, ev, true, `Incident ${ev.type} · ${ev.apiId === CONNECTION_SCOPE ? ev.connectionName : ev.apiId}`);
+        }
+      }),
     );
+  }
+
+  private async deliverGroup(target: ChannelDeliveryTarget, g: IncidentGroup) {
+    const { channel } = target;
+    const summary = `Groupe : ${groupTitle(g).text} (${g.events.map((e) => e.apiId).slice(0, 5).join(", ")}${g.events.length > 5 ? "…" : ""})`;
+    const log = (ok: boolean, errorMessage?: string) =>
+      this.channels.recordLog({
+        channelId: channel.id,
+        channelName: channel.name,
+        channelKind: channel.kind,
+        eventType: g.kind === "recovery" ? "incident.group.resolved" : "incident.group.opened",
+        connectionId: g.connectionId,
+        apiId: null,
+        severity: g.events.some((e) => e.health === "down") ? "down" : "degraded",
+        summary,
+        ok,
+        ...(errorMessage ? { errorMessage } : {}),
+      });
+    try {
+      await this.dispatchGroup(target, g);
+      this.channels.recordStatus(channel.id, true, "Envoyé (groupé)");
+      log(true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.log.warn({ channelId: channel.id, err: msg }, "Notification groupée en échec");
+      this.channels.recordStatus(channel.id, false, msg);
+      log(false, msg);
+    }
+  }
+
+  private async dispatchGroup(target: ChannelDeliveryTarget, g: IncidentGroup) {
+    const { channel, url, secrets } = target;
+    const publicUrl = this.opts.publicUrl;
+    if (channel.kind === "email") {
+      await this.sendEmail(channel, secrets, buildEmailGroup(g, publicUrl));
+      return;
+    }
+    if (channel.kind === "freshservice") {
+      await this.dispatchFreshserviceGroup(target, g);
+      return;
+    }
+    if (!url) throw new HttpError(400, "URL manquante");
+    const body =
+      channel.kind === "slack"
+        ? buildSlackGroupPayload(g, publicUrl)
+        : channel.kind === "discord"
+          ? buildDiscordGroupPayload(g, publicUrl)
+          : teamsGroupCard(g, channel, publicUrl);
+    await this.sendWithRetry(channel.kind, url, body, true);
+  }
+
+  // Un seul ticket pour le groupe ; chaque incident y est rattaché pour les notes et la résolution.
+  private async dispatchFreshserviceGroup(target: ChannelDeliveryTarget, g: IncidentGroup) {
+    const { channel, secrets } = target;
+    const cfg = channel.freshserviceConfig;
+    if (!cfg) throw new HttpError(400, "Configuration Freshservice absente");
+    const apiKey = secrets.freshserviceApiKey;
+    if (!apiKey) throw new HttpError(400, "Clé API Freshservice absente");
+    const base = `https://${assertValidFreshserviceDomain(cfg.domain)}/api/v2/tickets`;
+    const res = await this.sendWithRetry("webhook", base, buildFreshserviceGroupTicket(g, cfg, this.opts.publicUrl), true, {
+      authHeaderName: "Authorization",
+      authHeaderValue: this.freshserviceAuthHeader(apiKey),
+    });
+    try {
+      const data = (await res.json()) as { ticket?: { id?: number | string } };
+      if (data?.ticket?.id !== undefined) {
+        for (const ev of g.events) this.channels.setExternalRef(channel.id, `incident:${ev.connectionId}:${ev.apiId}`, String(data.ticket.id));
+      }
+    } catch {
+      // Réponse sans JSON exploitable : le ticket existe mais ne sera pas résolu automatiquement.
+    }
   }
 
   async notifyChange(n: ChangeNotice): Promise<void> {
@@ -1367,14 +1464,21 @@ export class TeamsNotifier implements Notifier {
       if (ev.type === "resolved") {
         if (!existingId) return;
         const dur = ev.resolvedAt ? formatDuration(Date.parse(ev.resolvedAt) - Date.parse(ev.startedAt)) : "";
+        // Ticket groupé : on ne le résout qu'au rétablissement de la dernière API rattachée.
+        this.channels.deleteExternalRef(channel.id, dedupKey);
+        const remaining = this.channels.countExternalRefs(channel.id, existingId);
+        const who = ev.apiId === CONNECTION_SCOPE ? "Incident" : `${escapeHtml(ev.apiId)} :`;
         await this.sendWithRetry(
           "webhook",
           `${base}/${encodeURIComponent(existingId)}/notes`,
-          { body: `<p>✅ Incident rétabli automatiquement par APIM Monitor${dur ? ` (durée : ${escapeHtml(dur)})` : ""}.</p>`, private: true },
+          {
+            body: `<p>✅ ${who} rétabli automatiquement par APIM Monitor${dur ? ` (durée : ${escapeHtml(dur)})` : ""}.${remaining ? ` Encore ${remaining} API en anomalie sur ce ticket.` : ""}</p>`,
+            private: true,
+          },
           retry,
           authOpts,
         );
-        if (cfg.autoResolve) {
+        if (cfg.autoResolve && remaining === 0) {
           await this.sendWithRetry(
             "webhook",
             `${base}/${encodeURIComponent(existingId)}`,
@@ -1383,7 +1487,6 @@ export class TeamsNotifier implements Notifier {
             { ...authOpts, method: "PUT" },
           );
         }
-        this.channels.deleteExternalRef(channel.id, dedupKey);
         return;
       }
 

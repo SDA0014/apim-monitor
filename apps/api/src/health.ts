@@ -14,6 +14,8 @@ export const MIN_OP_REQUESTS_FOR_ERRORS = 5;
 export const MIN_OP_ERRORS_COUNT = 3;
 // Une API trop peu sollicitée à cette heure-là n'a pas de "trafic habituel" fiable.
 export const MIN_BASELINE_REQUESTS = 30;
+// Seuils dynamiques : sous ce volume de référence, la latence et le taux d'erreur habituels ne sont pas fiables.
+export const MIN_REFERENCE_REQUESTS = 100;
 
 export type HealthThresholds = {
   downErrorRate: number; // défaut 0.10 (10 %)
@@ -33,6 +35,9 @@ export type HealthThresholds = {
   resolveChecks?: number | null; // vérifications OK avant rétablissement (null = valeur serveur)
   runbookUrl?: string | null; // lien vers procédure / runbook injecté dans les alertes
   customMessage?: string | null; // contexte métier / consigne injecté dans les alertes
+  dynamicBaseline?: boolean; // seuils dynamiques : comparer à la référence habituelle (défaut false)
+  dynamicFactor?: number; // dégradée si la valeur dépasse N × la référence (défaut 3)
+  dynamicMinP95Ms?: number; // plancher de latence : en dessous, jamais « lente » (défaut 300 ms)
 };
 
 export const DEFAULT_THRESHOLDS: Required<HealthThresholds> = {
@@ -53,6 +58,9 @@ export const DEFAULT_THRESHOLDS: Required<HealthThresholds> = {
   resolveChecks: null,
   runbookUrl: null,
   customMessage: null,
+  dynamicBaseline: false,
+  dynamicFactor: 3,
+  dynamicMinP95Ms: 300,
 };
 
 export type HealthInput = {
@@ -61,7 +69,36 @@ export type HealthInput = {
   p95Ms: number;
   baselineRequests?: number; // même fenêtre, la veille
   operations?: { operation: string; requests: number; errors: number }[];
+  // Référence pour les seuils dynamiques : même heure la veille et il y a 7 jours (fenêtres d'1 h).
+  reference?: { requests: number; errors: number; p95Ms: number };
 };
+
+export type EffectiveThresholds = {
+  degradedErrorRate: number;
+  downErrorRate: number;
+  latencyMs: number;
+  dynamic: boolean; // false : seuils fixes (option désactivée ou référence insuffisante)
+};
+
+/**
+ * Seuils réellement appliqués à une API. En mode dynamique, une API est « dégradée » quand elle dépasse
+ * N fois sa valeur habituelle, sans descendre sous les seuils fixes (taux d'erreur) ni sous le plancher
+ * de latence. Le seuil de panne reste un plancher fixe. Sans référence fiable : seuils fixes.
+ */
+export function effectiveThresholds(t: HealthThresholds, reference?: HealthInput["reference"]): EffectiveThresholds {
+  const fixed = { degradedErrorRate: t.degradedErrorRate, downErrorRate: t.downErrorRate, latencyMs: t.degradedP95Ms, dynamic: false };
+  if (!t.dynamicBaseline || !reference || reference.requests < MIN_REFERENCE_REQUESTS) return fixed;
+  const factor = t.dynamicFactor ?? DEFAULT_THRESHOLDS.dynamicFactor;
+  const minP95 = t.dynamicMinP95Ms ?? DEFAULT_THRESHOLDS.dynamicMinP95Ms;
+  const refRate = reference.errors / reference.requests;
+  const degradedErrorRate = Math.max(t.degradedErrorRate, refRate * factor);
+  return {
+    degradedErrorRate,
+    downErrorRate: Math.max(t.downErrorRate, degradedErrorRate),
+    latencyMs: reference.p95Ms > 0 ? Math.max(minP95, Math.round(reference.p95Ms * factor)) : t.degradedP95Ms,
+    dynamic: true,
+  };
+}
 export type HealthResult = {
   health: Health;
   reason: HealthReason | null;
@@ -103,12 +140,13 @@ export function computeHealth(s: HealthInput, t: HealthThresholds = DEFAULT_THRE
     return t.enableSilence !== false && hasBaseline ? attach("down", "silence") : attach("unknown", null);
   }
 
+  const eff = effectiveThresholds(t, s.reference);
   if (t.enableErrors !== false && s.requests >= MIN_REQUESTS_FOR_ERRORS) {
     const errorRate = s.errors / s.requests;
-    if (errorRate >= t.downErrorRate) return attach("down", "errors");
-    if (errorRate >= t.degradedErrorRate) return attach("degraded", "errors");
+    if (errorRate >= eff.downErrorRate) return attach("down", "errors");
+    if (errorRate >= eff.degradedErrorRate) return attach("degraded", "errors");
   }
-  if (t.enableLatency !== false && s.p95Ms >= t.degradedP95Ms) return attach("degraded", "latency");
+  if (t.enableLatency !== false && s.p95Ms >= eff.latencyMs) return attach("degraded", "latency");
   if (t.enableTrafficDrop !== false && hasBaseline && s.requests < s.baselineRequests! * t.trafficDropRatio) {
     return attach("degraded", "traffic_drop");
   }

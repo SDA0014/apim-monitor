@@ -36,6 +36,7 @@ const channel = (over: Partial<Channel> = {}): Channel => ({
   connectionFilter: [],
   apiFilter: [],
   schedule: null,
+  groupThreshold: 3,
   hasUrl: true,
   hasSecret: false,
   createdAt: "2026-12-10T10:00:00.000Z",
@@ -46,7 +47,8 @@ const channel = (over: Partial<Channel> = {}): Channel => ({
 async function mountPanel(list: Channel[] = []) {
   mocks.channels.mockResolvedValue(list);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const wrapper = mount(ChannelsPanel, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+  // Les liens d'aide (RouterLink) sont neutralisés : ce test porte sur le formulaire, pas sur la navigation.
+  const wrapper = mount(ChannelsPanel, { global: { plugins: [[VueQueryPlugin, { queryClient }]], stubs: { HelpLink: true } } });
   await flushPromises();
   return wrapper;
 }
@@ -166,6 +168,16 @@ describe("Formulaire Teams", () => {
     await w.get("form").trigger("submit");
     await flushPromises();
     expect(mocks.createChannel).not.toHaveBeenCalled();
+  });
+
+  it("envoie le seuil de regroupement choisi", async () => {
+    const w = await mountPanel();
+    await openNew(w, "Microsoft Teams");
+    await field(w, "URL du webhook").setValue("https://x.logic.azure.com/workflows/1");
+    await field(w, "Regroupement des alertes").setValue("5");
+    await w.get("form").trigger("submit");
+    await flushPromises();
+    expect(sentInput().groupThreshold).toBe(5);
   });
 
   it("le bouton de variable insère {api} dans le titre", async () => {

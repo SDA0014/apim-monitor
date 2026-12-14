@@ -6,6 +6,7 @@ import { connectionId } from "../lib/connection";
 import type { AlertSchedule, RuleEvalResult, RuleFamily, RuleMetric, RuleOperator, RuleSeverity, RuleWindow, WatchRule, WatchRuleInput } from "../types";
 import AlertScheduleConfig from "./AlertScheduleConfig.vue";
 import AllowedIpsConfig from "./AllowedIpsConfig.vue";
+import DynamicBaselineConfig from "./DynamicBaselineConfig.vue";
 import HttpCodesConfig from "./HttpCodesConfig.vue";
 import Icon from "./layout/Icon.vue";
 
@@ -69,6 +70,9 @@ const thForm = reactive({
   resolveChecks: null as number | null,
   runbookUrl: "",
   customMessage: "",
+  dynamicBaseline: false,
+  dynamicFactor: 3,
+  dynamicMinP95Ms: 300,
 });
 const thMsg = ref("");
 const thErr = ref("");
@@ -94,6 +98,9 @@ watch(
     thForm.resolveChecks = t.resolveChecks ?? null;
     thForm.runbookUrl = t.runbookUrl ?? "";
     thForm.customMessage = t.customMessage ?? "";
+    thForm.dynamicBaseline = t.dynamicBaseline === true;
+    thForm.dynamicFactor = t.dynamicFactor ?? 3;
+    thForm.dynamicMinP95Ms = t.dynamicMinP95Ms ?? 300;
   },
   { immediate: true },
 );
@@ -135,6 +142,9 @@ const saveThresholds = useMutation({
       resolveChecks: thForm.resolveChecks || null,
       runbookUrl: thForm.runbookUrl.trim() || null,
       customMessage: thForm.customMessage.trim() || null,
+      dynamicBaseline: thForm.dynamicBaseline,
+      dynamicFactor: Number(thForm.dynamicFactor) || 3,
+      dynamicMinP95Ms: Math.round(Number(thForm.dynamicMinP95Ms) || 0),
     }),
   onSuccess: () => {
     thErr.value = "";
@@ -497,6 +507,12 @@ const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateSty
           v-model:error-codes="thForm.errorCodes"
           v-model:ignored-codes="thForm.ignoredCodes"
           :disabled="!canEdit"
+        />
+
+        <DynamicBaselineConfig
+          v-model:enabled="thForm.dynamicBaseline"
+          v-model:factor="thForm.dynamicFactor"
+          v-model:min-p95-ms="thForm.dynamicMinP95Ms" :disabled="!canEdit"
         />
 
         <AllowedIpsConfig v-model:allowed-ips="thForm.allowedIps" :disabled="!canEdit" />

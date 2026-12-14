@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HelpLink from "./ui/HelpLink.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, reactive, ref, watch } from "vue";
 import { admin, api } from "../lib/api";
@@ -322,7 +323,10 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
   <section class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-base font-semibold text-slate-900 dark:text-white">Règles & Événements à surveiller</h2>
+        <h2 class="flex items-center gap-2 text-base font-semibold text-slate-900 dark:text-white">
+          Règles & Événements à surveiller
+          <HelpLink doc="administration" anchor="4-règles-dalerte" label="règles d'alerte" />
+        </h2>
         <p class="text-xs text-slate-500 dark:text-slate-400">
           Définis des événements précis à détecter (codes HTTP, routes lentes, exceptions, dépendances, déploiements Azure) avec routage multi-canaux.
         </p>

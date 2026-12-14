@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HelpLink from "./ui/HelpLink.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { reactive, ref, watch } from "vue";
 import { admin } from "../lib/api";
@@ -203,7 +204,10 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
       <summary class="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 px-5 py-4">
         <div class="flex flex-wrap items-center gap-2.5">
           <Icon name="chevron" class="h-4 w-4 text-slate-400 transition-transform group-open:rotate-90" />
-          <h2 class="text-sm font-semibold text-slate-900 dark:text-white">Configuration SSO Microsoft Entra ID</h2>
+          <h2 class="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+          Configuration SSO Microsoft Entra ID
+          <HelpLink doc="administration" anchor="configuration-sso-microsoft-entra-id" label="configuration SSO" />
+        </h2>
           <span
             class="rounded-full px-2 py-0.5 text-[11px] font-semibold"
             :class="

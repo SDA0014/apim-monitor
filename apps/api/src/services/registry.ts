@@ -39,6 +39,9 @@ export class MetricsRegistry {
     const listApiIpOverrides = this.thresholds
       ? () => this.thresholds!.listApiOverrides(id).map((o) => ({ apiId: o.apiId, allowedIps: o.thresholds.allowedIps }))
       : () => [];
+    const hasDynamicBaseline = this.thresholds
+      ? () => this.thresholds!.get(id).dynamicBaseline || this.thresholds!.listApiOverrides(id).some((o) => o.thresholds.dynamicBaseline)
+      : () => false;
     if (conn.kind === "mock") return new MockService(this.includeActor, getThresholds, listApiIpOverrides);
 
     const creds = this.repo.credentials(id);
@@ -48,7 +51,15 @@ export class MetricsRegistry {
     const credential = creds
       ? new ClientSecretCredential(creds.tenantId, creds.clientId, creds.clientSecret)
       : new DefaultAzureCredential();
-    return new LogAnalyticsService(conn.workspaceId!, credential, this.includeActor, conn.activityWorkspaceId, getThresholds, listApiIpOverrides);
+    return new LogAnalyticsService(
+      conn.workspaceId!,
+      credential,
+      this.includeActor,
+      conn.activityWorkspaceId,
+      getThresholds,
+      listApiIpOverrides,
+      hasDynamicBaseline,
+    );
   }
 
   invalidate(id: string) {

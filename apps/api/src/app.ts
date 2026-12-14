@@ -10,6 +10,7 @@ import { ChannelRepo } from "./channels.js";
 import { ConnectionRepo } from "./connections.js";
 import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction, microsoftRedirectUri, trustProxy } from "./config.js";
 import { loadSecretKey } from "./crypto.js";
+import { ConfigTransfer } from "./configTransfer.js";
 import { openDb } from "./db.js";
 import { HttpError } from "./errors.js";
 import { FunctionAppRepo } from "./functionApps.js";
@@ -151,7 +152,8 @@ export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } 
 
   await app.register(authRoutes, { users, ssoSettings, audit, secretKey: key });
   await app.register(metricsRoutes, { registry, repo, incidents, functionApps, thresholds, rules, maintenances, channels, probes, rollups, statusShares, users, ssoSettings });
-  await app.register(adminRoutes, { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, incidents, probes, statusShares, users, ssoSettings, audit });
+  const configTransfer = new ConfigTransfer(db, { connections: repo, channels, thresholds, functionApps, probes, rules, maintenances, users });
+  await app.register(adminRoutes, { repo, registry, channels, teams, functionApps, thresholds, rules, maintenances, incidents, probes, statusShares, users, ssoSettings, audit, configTransfer });
 
   // Surveillance en tâche de fond: démarre une fois le serveur prêt, s'arrête avec lui.
   if (config.MONITOR_INTERVAL_SECONDS > 0) {

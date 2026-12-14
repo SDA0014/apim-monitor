@@ -21,6 +21,9 @@ type Row = {
   resolve_checks?: number | null;
   runbook_url?: string | null;
   custom_message?: string | null;
+  dynamic_baseline?: number;
+  dynamic_factor?: number;
+  dynamic_min_p95_ms?: number;
 };
 
 type ApiRow = Row & { api_id: string };
@@ -54,6 +57,9 @@ function normalizeRules(t: HealthThresholds) {
     resolveChecks: t.resolveChecks ?? null,
     runbookUrl: t.runbookUrl?.trim() || null,
     customMessage: t.customMessage?.trim() || null,
+    dynamicBaseline: t.dynamicBaseline === true,
+    dynamicFactor: t.dynamicFactor ?? DEFAULT_THRESHOLDS.dynamicFactor,
+    dynamicMinP95Ms: t.dynamicMinP95Ms ?? DEFAULT_THRESHOLDS.dynamicMinP95Ms,
   };
 }
 
@@ -75,6 +81,9 @@ const mapRow = (r: Row, custom: boolean, scope: "connection" | "api"): Threshold
   resolveChecks: r.resolve_checks ?? null,
   runbookUrl: r.runbook_url ?? null,
   customMessage: r.custom_message ?? null,
+  dynamicBaseline: (r.dynamic_baseline ?? 0) === 1,
+  dynamicFactor: r.dynamic_factor ?? DEFAULT_THRESHOLDS.dynamicFactor,
+  dynamicMinP95Ms: r.dynamic_min_p95_ms ?? DEFAULT_THRESHOLDS.dynamicMinP95Ms,
   custom,
   scope,
 });
@@ -99,9 +108,10 @@ export class ThresholdRepo {
            connection_id, down_error_rate, degraded_error_rate, degraded_p95_ms, traffic_drop_ratio, slo_target,
            error_codes, ignored_codes, allowed_ips,
            enable_errors, enable_latency, enable_traffic_drop, enable_silence, enable_operation_errors,
-           confirm_checks, resolve_checks, runbook_url, custom_message, updated_at
+           confirm_checks, resolve_checks, runbook_url, custom_message,
+           dynamic_baseline, dynamic_factor, dynamic_min_p95_ms, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(connection_id) DO UPDATE SET
            down_error_rate = excluded.down_error_rate,
            degraded_error_rate = excluded.degraded_error_rate,
@@ -120,6 +130,9 @@ export class ThresholdRepo {
            resolve_checks = excluded.resolve_checks,
            runbook_url = excluded.runbook_url,
            custom_message = excluded.custom_message,
+           dynamic_baseline = excluded.dynamic_baseline,
+           dynamic_factor = excluded.dynamic_factor,
+           dynamic_min_p95_ms = excluded.dynamic_min_p95_ms,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -141,6 +154,9 @@ export class ThresholdRepo {
         norm.resolveChecks,
         norm.runbookUrl,
         norm.customMessage,
+        norm.dynamicBaseline ? 1 : 0,
+        norm.dynamicFactor,
+        norm.dynamicMinP95Ms,
         now,
       );
     return { ...t, ...norm, custom: true, scope: "connection" };
@@ -183,9 +199,10 @@ export class ThresholdRepo {
            connection_id, api_id, down_error_rate, degraded_error_rate, degraded_p95_ms, traffic_drop_ratio, slo_target,
            error_codes, ignored_codes, allowed_ips,
            enable_errors, enable_latency, enable_traffic_drop, enable_silence, enable_operation_errors,
-           confirm_checks, resolve_checks, runbook_url, custom_message, updated_at
+           confirm_checks, resolve_checks, runbook_url, custom_message,
+           dynamic_baseline, dynamic_factor, dynamic_min_p95_ms, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(connection_id, api_id) DO UPDATE SET
            down_error_rate = excluded.down_error_rate,
            degraded_error_rate = excluded.degraded_error_rate,
@@ -204,6 +221,9 @@ export class ThresholdRepo {
            resolve_checks = excluded.resolve_checks,
            runbook_url = excluded.runbook_url,
            custom_message = excluded.custom_message,
+           dynamic_baseline = excluded.dynamic_baseline,
+           dynamic_factor = excluded.dynamic_factor,
+           dynamic_min_p95_ms = excluded.dynamic_min_p95_ms,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -226,6 +246,9 @@ export class ThresholdRepo {
         norm.resolveChecks,
         norm.runbookUrl,
         norm.customMessage,
+        norm.dynamicBaseline ? 1 : 0,
+        norm.dynamicFactor,
+        norm.dynamicMinP95Ms,
         now,
       );
     return { ...t, ...norm, custom: true, scope: "api" };

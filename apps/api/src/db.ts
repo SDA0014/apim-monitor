@@ -465,6 +465,12 @@ export function openDb(
     }
   }
 
+  // Migration: regroupement des alertes simultanées (seuil d'API, 0 = désactivé).
+  const groupCols = db.prepare("PRAGMA table_info(channels)").all() as unknown as { name: string }[];
+  if (!groupCols.some((c) => c.name === "group_threshold")) {
+    db.exec("ALTER TABLE channels ADD COLUMN group_threshold INTEGER NOT NULL DEFAULT 3");
+  }
+
   // Migration: élargir watch_rules (fenêtres 5m/15m, operator, confirm_checks, cooldown_minutes, plage horaire, runbook).
   const watchRulesSql = (
     db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'watch_rules'").get() as unknown as { sql?: string } | undefined
@@ -533,6 +539,10 @@ export function openDb(
     if (!tCols.has("resolve_checks")) db.exec(`ALTER TABLE ${tbl} ADD COLUMN resolve_checks INTEGER`);
     if (!tCols.has("runbook_url")) db.exec(`ALTER TABLE ${tbl} ADD COLUMN runbook_url TEXT`);
     if (!tCols.has("custom_message")) db.exec(`ALTER TABLE ${tbl} ADD COLUMN custom_message TEXT`);
+    // Seuils dynamiques (comparaison à la référence habituelle de l'API).
+    if (!tCols.has("dynamic_baseline")) db.exec(`ALTER TABLE ${tbl} ADD COLUMN dynamic_baseline INTEGER NOT NULL DEFAULT 0`);
+    if (!tCols.has("dynamic_factor")) db.exec(`ALTER TABLE ${tbl} ADD COLUMN dynamic_factor REAL NOT NULL DEFAULT 3`);
+    if (!tCols.has("dynamic_min_p95_ms")) db.exec(`ALTER TABLE ${tbl} ADD COLUMN dynamic_min_p95_ms INTEGER NOT NULL DEFAULT 300`);
   }
 
   // Migration: prise en charge / acquittement et résolution manuelle sur les incidents existants.

@@ -33,6 +33,7 @@ const links: { label: string; to: string; names: string[]; badge?: boolean }[] =
   { label: "Incidents", to: "/incidents", names: ["incidents"], badge: true },
   { label: "Changements", to: "/changes", names: ["changes"] },
   { label: "Administration", to: "/admin", names: ["admin"] },
+  { label: "Aide", to: "/aide", names: ["help"] },
 ];
 const isActive = (names: string[]) => names.includes(String(route.name));
 

@@ -12,6 +12,7 @@ export type AuditCategory =
   | "incident"
   | "probe"
   | "status_share"
+  | "config"
   | "user"
   | "sso";
 

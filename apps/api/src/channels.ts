@@ -62,6 +62,7 @@ export type ChannelDto = {
   connectionFilter: string[]; // vide = toutes les connexions
   apiFilter: string[]; // vide = toutes les API
   schedule: AlertSchedule | null;
+  groupThreshold: number; // regrouper à partir de N API simultanées (0 = désactivé)
   hasUrl: boolean;
   hasSecret: boolean;
   emailConfig?: EmailChannelConfig;
@@ -101,6 +102,7 @@ export type ChannelInput = {
   connectionFilter?: string[];
   apiFilter?: string[];
   schedule?: AlertSchedule | null;
+  groupThreshold?: number;
   email?: {
     smtpHost: string;
     smtpPort: number;
@@ -164,6 +166,7 @@ type Row = {
   config_json: string | null;
   secret_enc: string | null;
   schedule_json: string | null;
+  group_threshold?: number;
   host: string;
   min_severity: MinSeverity;
   enabled: number;
@@ -230,6 +233,7 @@ function toDto(r: Row, key: Buffer): ChannelDto {
     connectionFilter: parseJson<string[]>(r.connection_filter, []),
     apiFilter: parseJson<string[]>(r.api_filter, []),
     schedule: parseJson<AlertSchedule | null>(r.schedule_json, null),
+    groupThreshold: r.group_threshold ?? 3,
     hasUrl: Boolean(r.url_enc),
     hasSecret,
     createdAt: r.created_at,
@@ -432,8 +436,8 @@ export class ChannelRepo {
       this.db
         .prepare(
           `INSERT INTO channels
-            (id, name, kind, url_enc, config_json, secret_enc, schedule_json, host, min_severity, enabled, notify_incidents, notify_recovery, notify_changes, connection_filter, api_filter, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            (id, name, kind, url_enc, config_json, secret_enc, schedule_json, host, min_severity, enabled, notify_incidents, notify_recovery, notify_changes, connection_filter, api_filter, group_threshold, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -451,6 +455,7 @@ export class ChannelRepo {
           input.notifyChanges ? 1 : 0,
           connFilter,
           apiFilter,
+          input.groupThreshold ?? 3,
           now,
           now,
         );
@@ -489,7 +494,7 @@ export class ChannelRepo {
           `UPDATE channels
            SET name = ?, kind = ?, config_json = ?, secret_enc = ?, schedule_json = ?, min_severity = ?, enabled = ?,
                notify_incidents = ?, notify_recovery = ?, notify_changes = ?,
-               connection_filter = ?, api_filter = ?, updated_at = ?
+               connection_filter = ?, api_filter = ?, group_threshold = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -505,6 +510,7 @@ export class ChannelRepo {
           input.notifyChanges ? 1 : 0,
           connFilter,
           apiFilter,
+          input.groupThreshold ?? existing.group_threshold ?? 3,
           new Date().toISOString(),
           id,
         );
@@ -564,6 +570,14 @@ export class ChannelRepo {
          ON CONFLICT(channel_id, dedup_key) DO UPDATE SET external_id = excluded.external_id, updated_at = excluded.updated_at`,
       )
       .run(channelId, dedupKey, externalId, new Date().toISOString());
+  }
+
+  /** Nombre d'incidents encore rattachés à un même ticket externe (ticket groupé Freshservice). */
+  countExternalRefs(channelId: string, externalId: string): number {
+    const r = this.db
+      .prepare("SELECT COUNT(*) AS n FROM channel_external_refs WHERE channel_id = ? AND external_id = ?")
+      .get(channelId, externalId) as unknown as { n: number };
+    return r.n;
   }
 
   deleteExternalRef(channelId: string, dedupKey: string) {

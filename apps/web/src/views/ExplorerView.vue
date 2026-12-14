@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HelpLink from "../components/ui/HelpLink.vue";
 import { useQuery } from "@tanstack/vue-query";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
@@ -357,7 +358,10 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
 <template>
   <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
     <div>
-      <h1 class="text-xl font-semibold tracking-tight text-slate-900 dark:text-white">Explorateur de requêtes & Traces</h1>
+      <h1 class="flex items-center gap-2 text-xl font-semibold tracking-tight text-slate-900 dark:text-white">
+        Explorateur de requêtes & Traces
+        <HelpLink doc="guide" anchor="8-explorateur-de-requêtes-et-traces" label="Explorateur" />
+      </h1>
       <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
         Inspecte les erreurs, latences et traces bout-en-bout (APIM → Function App → Dépendances) sans ouvrir Log Analytics.
       </p>

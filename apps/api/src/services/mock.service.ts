@@ -280,6 +280,8 @@ export class MockService implements MetricsService {
           p95Ms: p.baseP95,
           baselineRequests: baselineReqs,
           operations: opHealthInput,
+          // Référence de démo pour les seuils dynamiques : trafic habituel, latence et erreurs « normales ».
+          reference: { requests: Math.round(p.reqPerMin * 120), errors: Math.round(p.reqPerMin * 120 * 0.002), p95Ms: Math.round(p.baseP95 * 0.8) },
         },
         th,
       );

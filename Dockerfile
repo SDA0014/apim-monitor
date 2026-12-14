@@ -9,6 +9,7 @@ RUN npm ci
 
 COPY apps/api apps/api
 COPY apps/web apps/web
+COPY docs docs
 RUN npm run build -w apps/api && npm run build -w apps/web
 
 FROM node:24-alpine

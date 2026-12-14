@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HelpLink from "../components/ui/HelpLink.vue";
 import { useQuery } from "@tanstack/vue-query";
 import { computed, ref } from "vue";
 import { RouterLink } from "vue-router";
@@ -122,7 +123,10 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
 
 <template>
   <div class="mb-5">
-    <h1 class="text-xl font-semibold tracking-tight text-slate-900 dark:text-white">Incidents & Fiabilité</h1>
+    <h1 class="flex items-center gap-2 text-xl font-semibold tracking-tight text-slate-900 dark:text-white">
+      Incidents & Fiabilité
+      <HelpLink doc="alertes" anchor="3-cycle-de-vie-dun-incident" label="cycle de vie d'un incident" />
+    </h1>
     <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
       Détection automatique avec anti-bruit et rapprochement temporel des déploiements.
     </p>

@@ -5,6 +5,7 @@ COPY package.json package-lock.json ./
 COPY apps/web/package.json apps/web/
 RUN npm ci -w apps/web
 COPY apps/web apps/web
+COPY docs docs
 RUN npm run build -w apps/web
 
 FROM nginx:1.27-alpine

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HelpLink from "./ui/HelpLink.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, reactive, ref } from "vue";
 import { admin, api } from "../lib/api";
@@ -142,6 +143,7 @@ const form = reactive({
   connectionFilter: [] as string[],
   apiFilter: [] as string[],
   schedule: null as AlertSchedule | null,
+  groupThreshold: 3,
   // E-mail SMTP
   smtpHost: "",
   smtpPort: 587,
@@ -261,6 +263,7 @@ function startEdit(c: Channel | "new") {
       connectionFilter: [],
       apiFilter: [],
       schedule: null,
+      groupThreshold: 3,
       smtpHost: "",
       smtpPort: 587,
       smtpSecurity: "starttls" as SmtpSecurity,
@@ -318,6 +321,7 @@ function startEdit(c: Channel | "new") {
       connectionFilter: [...(c.connectionFilter ?? [])],
       apiFilter: [...(c.apiFilter ?? [])],
       schedule: c.schedule ? { ...c.schedule, days: [...c.schedule.days] } : null,
+      groupThreshold: c.groupThreshold ?? 3,
       smtpHost: ec?.smtpHost ?? "",
       smtpPort: ec?.smtpPort ?? 587,
       smtpSecurity: ec?.smtpSecurity ?? "starttls",
@@ -464,6 +468,7 @@ const save = useMutation({
       connectionFilter: form.connectionFilter,
       apiFilter: form.apiFilter,
       schedule: form.schedule?.enabled ? form.schedule : null,
+      groupThreshold: Number(form.groupThreshold),
     };
 
     if (form.kind === "email") {
@@ -575,6 +580,20 @@ function done(id: string) {
   return r && r !== "running" ? r : undefined;
 }
 
+// Regroupement des alertes : Teams, Slack, Discord, e-mail et Freshservice (API Tickets).
+// PagerDuty regroupe déjà de son côté ; un webhook générique attend un événement par incident.
+const supportsGrouping = computed(
+  () =>
+    form.kind === "teams" ||
+    form.kind === "slack" ||
+    form.kind === "discord" ||
+    form.kind === "email" ||
+    (form.kind === "freshservice" && form.fsMode === "tickets_v2"),
+);
+const channelGroups = (c: Channel) =>
+  c.groupThreshold >= 2 &&
+  (["teams", "slack", "discord", "email"].includes(c.kind) || (c.kind === "freshservice" && c.freshserviceConfig?.mode === "tickets_v2"));
+
 const isWebhookUrlKind = computed(() =>
   form.kind === "teams" ||
   form.kind === "slack" ||
@@ -606,6 +625,7 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
       <div>
         <h2 class="text-base font-semibold text-slate-900 dark:text-white">
           Canaux de notification (Teams, Slack, Discord, E-mail, PagerDuty, Webhook)
+          <HelpLink doc="administration" anchor="6-canaux-de-notification" label="canaux de notification" />
         </h2>
         <p class="text-xs text-slate-500 dark:text-slate-400">
           Routage multi-canaux par connexion, API, gravité et type d'événement (incident, rétablissement, changement).
@@ -651,7 +671,7 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
         </div>
       </div>
 
-      <div class="grid gap-4 sm:grid-cols-2">
+      <div class="grid gap-4" :class="supportsGrouping ? 'sm:grid-cols-3' : 'sm:grid-cols-2'">
         <label class="block text-sm font-medium text-slate-700 dark:text-slate-300">
           Nom du canal
           <input v-model="form.name" required maxlength="60" placeholder="Ex : Astreinte API Prod" :class="field" />
@@ -662,6 +682,24 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
             <option value="degraded">Dégradée (tout incident)</option>
             <option value="down">En panne uniquement</option>
           </select>
+        </label>
+        <label v-if="supportsGrouping" class="block text-sm font-medium text-slate-700 dark:text-slate-300">
+          Regroupement des alertes
+          <HelpLink doc="alertes" anchor="5-regroupement-des-alertes-anti-tempête" label="regroupement des alertes" />
+          <select v-model.number="form.groupThreshold" :class="field">
+            <option :value="0">Désactivé (un message par API)</option>
+            <option :value="2">À partir de 2 API simultanées</option>
+            <option :value="3">À partir de 3 API simultanées</option>
+            <option :value="5">À partir de 5 API simultanées</option>
+            <option :value="10">À partir de 10 API simultanées</option>
+          </select>
+          <span class="mt-1 block text-[11px] font-normal text-slate-500 dark:text-slate-400">
+            {{
+              form.kind === "freshservice"
+                ? "Un seul ticket pour les API touchées en même temps, résolu au rétablissement de la dernière."
+                : "Un seul message quand plusieurs API tombent en même temps (backend commun, réseau…)."
+            }}
+          </span>
         </label>
       </div>
 
@@ -699,7 +737,10 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
         <!-- Personnalisation de la carte Teams + aperçu -->
         <div v-if="form.kind === 'teams'" class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/40">
           <div class="mb-3">
-            <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Personnalisation du message</div>
+            <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Personnalisation du message
+              <HelpLink doc="administration" anchor="teams--personnalisation-du-message" label="personnalisation Teams" />
+            </div>
             <p class="text-[11px] text-slate-500 dark:text-slate-400">Laissez vide pour garder le message par défaut. S'applique aux incidents, règles, changements et tests.</p>
           </div>
           <div class="grid gap-5 lg:grid-cols-2">
@@ -990,7 +1031,10 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
       <!-- Personnalisation des tickets Freshservice + aperçu (les deux modes) -->
       <div v-if="form.kind === 'freshservice'" class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/40">
         <div class="mb-3">
-          <div class="text-xs font-semibold text-slate-800 dark:text-slate-200">Personnalisation du ticket</div>
+          <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+            Personnalisation du ticket
+            <HelpLink doc="administration" anchor="freshservice--personnalisation-du-ticket" label="personnalisation Freshservice" />
+          </div>
           <p class="text-[11px] text-slate-500 dark:text-slate-400">Laissez vide pour garder les valeurs par défaut. S'applique aux incidents et aux règles.</p>
         </div>
         <div class="grid gap-5 lg:grid-cols-2">
@@ -1227,6 +1271,13 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
           </span>
           <span v-if="c.freshserviceConfig" class="rounded bg-teal-50 px-2 py-0.5 font-mono text-[11px] text-teal-800 dark:bg-teal-950/60 dark:text-teal-300">
             {{ c.freshserviceConfig.mode === "tickets_v2" ? "Tickets v2" : "Webhook" }}
+          </span>
+          <span
+            v-if="channelGroups(c)"
+            class="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+            :title="`Alertes regroupées à partir de ${c.groupThreshold} API simultanées`"
+          >
+            Regroupement ≥ {{ c.groupThreshold }}
           </span>
           <span v-if="c.schedule?.enabled" class="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
             Plage {{ c.schedule.startTime }}–{{ c.schedule.endTime }}

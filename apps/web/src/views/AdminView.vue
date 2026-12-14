@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, ref } from "vue";
 import AuditPanel from "../components/AuditPanel.vue";
 import ChannelsPanel from "../components/ChannelsPanel.vue";
+import ConfigTransferPanel from "../components/ConfigTransferPanel.vue";
 import ConnectionForm from "../components/ConnectionForm.vue";
 import FunctionAppsPanel from "../components/FunctionAppsPanel.vue";
 import MaintenancePanel from "../components/MaintenancePanel.vue";
@@ -16,7 +17,7 @@ import type { AdminConnection, ConnectionInput, Permission, TestResult } from ".
 
 const qc = useQueryClient();
 const status = useQuery({ queryKey: ["admin-status"], queryFn: admin.status });
-const tab = useRouteQuery<"connections" | "channels" | "thresholds" | "rules" | "maintenance" | "users" | "audit">("tab", "connections", [
+const tab = useRouteQuery<"connections" | "channels" | "thresholds" | "rules" | "maintenance" | "users" | "audit" | "config">("tab", "connections", [
   "connections",
   "channels",
   "thresholds",
@@ -24,6 +25,7 @@ const tab = useRouteQuery<"connections" | "channels" | "thresholds" | "rules" | 
   "maintenance",
   "users",
   "audit",
+  "config",
 ]);
 
 const tokenInput = ref("");
@@ -58,7 +60,7 @@ const list = useQuery({
 const unauthorized = computed(() => list.error.value instanceof ApiError && list.error.value.status === 401);
 
 const visibleTabs = computed(() => {
-  const items: { id: "connections" | "rules" | "maintenance" | "channels" | "thresholds" | "users" | "audit"; label: string }[] = [];
+  const items: { id: "connections" | "rules" | "maintenance" | "channels" | "thresholds" | "users" | "audit" | "config"; label: string }[] = [];
   if (canManageConnections.value) {
     items.push({ id: "connections", label: `Connexions (${list.data.value?.length ?? 0})` });
   }
@@ -71,6 +73,7 @@ const visibleTabs = computed(() => {
   if (canManageUsers.value) {
     items.push({ id: "users", label: "Utilisateurs" });
     items.push({ id: "audit", label: "Audit" });
+    items.push({ id: "config", label: "Export / import" });
   }
   return items;
 });
@@ -334,6 +337,7 @@ function historyDays(r: TestResult): string {
     <MaintenancePanel v-else-if="activeTab === 'maintenance'" :connections="list.data.value" />
     <UsersPanel v-else-if="activeTab === 'users' && canManageUsers" :connections="list.data.value" />
     <AuditPanel v-else-if="activeTab === 'audit' && canManageUsers" />
+    <ConfigTransferPanel v-else-if="activeTab === 'config' && canManageUsers" :connections="list.data.value" />
     <ThresholdsPanel v-else :connections="list.data.value" />
   </template>
 </template>

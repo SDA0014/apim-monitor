@@ -30,6 +30,7 @@ const PAGES: Item[] = [
   { id: "p-incidents", label: "Incidents", hint: "Page", group: "Pages", to: "/incidents" },
   { id: "p-changes", label: "Changements", hint: "Journal Azure", group: "Pages", to: "/changes" },
   { id: "p-admin", label: "Administration", hint: "Connexions & seuils", group: "Pages", to: "/admin" },
+  { id: "p-help", label: "Aide", hint: "Documentation", group: "Pages", to: "/aide" },
 ];
 const SEVERITY: Record<Health, number> = { down: 0, degraded: 1, unknown: 2, ok: 3 };
 

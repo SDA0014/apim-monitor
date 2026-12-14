@@ -154,6 +154,9 @@ export type HealthThresholds = {
   resolveChecks?: number | null;
   runbookUrl?: string | null;
   customMessage?: string | null;
+  dynamicBaseline?: boolean;
+  dynamicFactor?: number;
+  dynamicMinP95Ms?: number;
   custom?: boolean;
   scope?: "default" | "connection" | "api";
 };
@@ -278,6 +281,29 @@ export type FreshservicePreviewResult = {
   payload: Record<string, unknown> & { subject: string };
 };
 
+export type ConfigSection = "channels" | "thresholds" | "functionApps" | "probes" | "rules" | "maintenances" | "users";
+
+// Fichier d'export de configuration (seuls les champs utiles à l'écran d'import sont typés).
+export type ConfigExportFile = {
+  format: "apim-monitor-config";
+  version: number;
+  exportedAt: string;
+  connections: { id: string; name: string; kind: string }[];
+  channels?: unknown[];
+  thresholds?: { connectionId: string; connection: unknown | null; apis: unknown[] }[];
+  functionApps?: unknown[];
+  probes?: unknown[];
+  rules?: unknown[];
+  maintenances?: unknown[];
+  users?: unknown[];
+};
+
+export type ConfigImportReport = {
+  dryRun: boolean;
+  sections: Partial<Record<ConfigSection, { created: number; updated: number; skipped: number }>>;
+  warnings: string[];
+};
+
 export type TeamsChannelConfig = {
   titleTemplate: string | null;
   headerText: string | null;
@@ -316,6 +342,7 @@ export type Channel = {
   connectionFilter: string[];
   apiFilter: string[];
   schedule: AlertSchedule | null;
+  groupThreshold: number;
   hasUrl: boolean;
   hasSecret: boolean;
   emailConfig?: EmailChannelConfig;
@@ -355,6 +382,7 @@ export type ChannelInput = {
   connectionFilter?: string[];
   apiFilter?: string[];
   schedule?: AlertSchedule | null;
+  groupThreshold?: number;
   email?: {
     smtpHost: string;
     smtpPort: number;
@@ -733,6 +761,7 @@ export type AuditCategory =
   | "incident"
   | "probe"
   | "status_share"
+  | "config"
   | "user"
   | "sso";
 

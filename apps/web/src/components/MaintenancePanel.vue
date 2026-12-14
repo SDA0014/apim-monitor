@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HelpLink from "./ui/HelpLink.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, reactive, ref, watch } from "vue";
 import { admin, api } from "../lib/api";
@@ -107,7 +108,10 @@ const field = "input-surface mt-1 w-full px-3 py-1.5 text-sm";
   <section class="space-y-5">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-base font-semibold text-slate-900 dark:text-white">Fenêtres de maintenance & Mise en silence (Snooze)</h2>
+        <h2 class="flex items-center gap-2 text-base font-semibold text-slate-900 dark:text-white">
+          Fenêtres de maintenance & Mise en silence (Snooze)
+          <HelpLink doc="administration" anchor="5-maintenances" label="maintenances" />
+        </h2>
         <p class="text-xs text-slate-500 dark:text-slate-400">
           Suspend l'ouverture d'incidents et les notifications pendant une intervention planifiée, pour une API ou toute la connexion.
         </p>

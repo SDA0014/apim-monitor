@@ -31,6 +31,9 @@ import type {
   OperationSummary,
   ProbeResult,
   PublicStatusPageData,
+  ConfigExportFile,
+  ConfigImportReport,
+  ConfigSection,
   FreshservicePreviewInput,
   FreshservicePreviewResult,
   FsPreviewSample,
@@ -193,6 +196,9 @@ export const admin = {
     request<TeamsCardPayload>("/api/admin/channels/teams-preview", { method: "POST", body: JSON.stringify({ sample, teams }) }, true),
   freshservicePreview: (sample: FsPreviewSample, freshservice: FreshservicePreviewInput) =>
     request<FreshservicePreviewResult>("/api/admin/channels/freshservice-preview", { method: "POST", body: JSON.stringify({ sample, freshservice }) }, true),
+  exportConfig: () => request<ConfigExportFile>("/api/admin/config/export", {}, true),
+  importConfig: (body: { config: ConfigExportFile; sections: ConfigSection[]; connectionMap: Record<string, string>; dryRun: boolean }) =>
+    request<ConfigImportReport>("/api/admin/config/import", { method: "POST", body: JSON.stringify(body) }, true),
   setChannelEnabled: (id: string, enabled: boolean) =>
     request<Channel>(`/api/admin/channels/${id}/enabled`, { method: "POST", body: JSON.stringify({ enabled }) }, true),
   testChannel: (id: string) =>

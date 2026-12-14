@@ -94,6 +94,8 @@ export class Monitor {
   private lastChangesCheck = 0;
   private lastRollupSync = 0;
   private baselined = new Set<string>();
+  // Changements récents par connexion, mis en cache le temps d'un passage (une requête au lieu d'une par API).
+  private changesCache = new Map<string, { at: number; events: Promise<ChangeEvent[]> }>();
 
   constructor(private deps: MonitorDeps) {}
 
@@ -191,7 +193,10 @@ export class Monitor {
       return;
     }
     this.sourceFailures.delete(conn.id);
-    await this.observe(conn, CONNECTION_SCOPE, { health: "ok", reason: null });
+    // Les événements du passage sont collectés puis envoyés ensemble : un canal peut ainsi regrouper
+    // les API touchées en même temps (anti-tempête) au lieu d'un message par API.
+    const batch: NotifyEvent[] = [];
+    await this.observe(conn, CONNECTION_SCOPE, { health: "ok", reason: null }, undefined, batch);
 
     const connProbes = this.deps.probes?.list(conn.id).filter((p) => p.enabled) ?? [];
     const probeByApi = new Map<string, { anyFail: boolean; anyPass: boolean }>();
@@ -208,20 +213,22 @@ export class Monitor {
       observedApis.add(api.apiId);
       const pState = probeByApi.get(api.apiId);
       if ((api.health === "ok" || api.health === "unknown") && pState?.anyFail) {
-        await this.observe(conn, api.apiId, { health: "down", reason: "probe_failed" });
+        await this.observe(conn, api.apiId, { health: "down", reason: "probe_failed" }, undefined, batch);
       } else {
-        await this.observe(conn, api.apiId, { health: api.health, reason: api.healthReason });
+        await this.observe(conn, api.apiId, { health: api.health, reason: api.healthReason }, undefined, batch);
       }
     }
 
     for (const [apiId, pState] of probeByApi) {
       if (observedApis.has(apiId)) continue;
       if (pState.anyFail) {
-        await this.observe(conn, apiId, { health: "down", reason: "probe_failed" });
+        await this.observe(conn, apiId, { health: "down", reason: "probe_failed" }, undefined, batch);
       } else if (pState.anyPass) {
-        await this.observe(conn, apiId, { health: "ok", reason: null });
+        await this.observe(conn, apiId, { health: "ok", reason: null }, undefined, batch);
       }
     }
+
+    await this.notifyBatch(batch);
   }
 
   // Si la surveillance n'arrive plus à lire la source, elle est aveugle: c'est un incident en soi
@@ -236,7 +243,9 @@ export class Monitor {
     }
   }
 
-  private async observe(conn: ConnectionDto, apiId: string, obs: Observation, confirmChecksOverride?: number) {
+  // `sink` : si fourni, l'événement est ajouté au lot du passage au lieu d'être envoyé tout de suite.
+  private async observe(conn: ConnectionDto, apiId: string, obs: Observation, confirmChecksOverride?: number, sink?: NotifyEvent[]) {
+    const emit = (ev: NotifyEvent) => (sink ? (sink.push(ev), Promise.resolve()) : this.notify(ev));
     const { incidents, maintenances, thresholds } = this.deps;
     const inMaintenance = apiId !== CONNECTION_SCOPE && Boolean(maintenances?.activeFor(conn.id, apiId));
     const th = apiId !== CONNECTION_SCOPE ? thresholds?.getForApi(conn.id, apiId) : undefined;
@@ -261,19 +270,19 @@ export class Monitor {
         if (inMaintenance) break;
         const inc = incidents.open(conn.id, apiId, decision.health, decision.reason);
         const recentChanges = await this.relatedChanges(conn, apiId);
-        await this.notify({ ...base, type: "opened", health: inc.health, reason: inc.reason, startedAt: inc.startedAt, recentChanges });
+        await emit({ ...base, type: "opened", health: inc.health, reason: inc.reason, startedAt: inc.startedAt, recentChanges });
         break;
       }
       case "escalate": {
         if (inMaintenance) break;
         incidents.escalate(open!.id, decision.health, decision.reason);
         const recentChanges = await this.relatedChanges(conn, apiId);
-        await this.notify({ ...base, type: "escalated", health: decision.health, reason: decision.reason, startedAt: open!.startedAt, recentChanges });
+        await emit({ ...base, type: "escalated", health: decision.health, reason: decision.reason, startedAt: open!.startedAt, recentChanges });
         break;
       }
       case "resolve": {
         const resolvedAt = incidents.resolve(open!.id);
-        await this.notify({ ...base, type: "resolved", health: open!.health, reason: open!.reason, startedAt: open!.startedAt, resolvedAt });
+        await emit({ ...base, type: "resolved", health: open!.health, reason: open!.reason, startedAt: open!.startedAt, resolvedAt });
         break;
       }
     }
@@ -284,14 +293,26 @@ export class Monitor {
   private async relatedChanges(conn: ConnectionDto, apiId: string): Promise<ChangeEvent[]> {
     if (apiId === CONNECTION_SCOPE) return [];
     try {
-      const res = await this.deps.registry.get(conn.id)?.changes("6h");
       const since = Date.now() - 60 * 60_000;
-      const events = annotateChanges(res?.events ?? [], this.deps.functionApps.list(conn.id));
+      const events = await this.connectionChanges(conn);
       return events.filter((e) => Date.parse(e.time) >= since && concernsApi(e, apiId)).slice(0, 5);
     } catch (e) {
       this.deps.log.warn({ err: e }, "Changements récents indisponibles"); // ne doit jamais bloquer l'alerte
       return [];
     }
+  }
+
+  // Changements de la connexion (6 h), partagés par toutes les API d'un même passage pendant 30 s.
+  private connectionChanges(conn: ConnectionDto): Promise<ChangeEvent[]> {
+    const cached = this.changesCache.get(conn.id);
+    if (cached && Date.now() - cached.at < 30_000) return cached.events;
+    const events = (async () => {
+      const res = await this.deps.registry.get(conn.id)?.changes("6h");
+      return annotateChanges(res?.events ?? [], this.deps.functionApps.list(conn.id));
+    })();
+    this.changesCache.set(conn.id, { at: Date.now(), events });
+    events.catch(() => this.changesCache.delete(conn.id)); // un échec ne doit pas rester en cache
+    return events;
   }
 
   // Notifie les changements apparus depuis la dernière vérification. Au tout premier passage sur une
@@ -396,6 +417,22 @@ export class Monitor {
       } catch (e) {
         this.deps.log.warn({ connectionId: conn.id, ruleId: rule.id, err: e }, "Évaluation de règle en échec");
       }
+    }
+  }
+
+  private async notifyBatch(events: NotifyEvent[]) {
+    if (!events.length) return;
+    if (events.length === 1 || !this.deps.notifier.notifyBatch) {
+      for (const ev of events) await this.notify(ev);
+      return;
+    }
+    for (const ev of events) {
+      this.deps.log.info({ event: ev.type, connectionId: ev.connectionId, apiId: ev.apiId, health: ev.health }, "Incident");
+    }
+    try {
+      await this.deps.notifier.notifyBatch(events);
+    } catch (e) {
+      this.deps.log.error({ err: e }, "Notification en échec"); // les incidents restent enregistrés
     }
   }
 

@@ -30,8 +30,9 @@ export const router = createRouter({
     { path: "/incidents", name: "incidents", component: () => import("../views/IncidentsView.vue"), meta: { title: "Incidents" } },
     { path: "/changes", name: "changes", component: () => import("../views/ChangesView.vue"), meta: { title: "Changements" } },
     { path: "/admin", name: "admin", component: () => import("../views/AdminView.vue"), meta: { title: "Administration" } },
+    { path: "/aide/:docId?", name: "help", component: () => import("../views/HelpView.vue"), meta: { title: "Aide" } },
   ],
-  scrollBehavior: (to, from) => (to.path !== from.path ? { top: 0 } : false),
+  scrollBehavior: (to, from) => (to.name === "help" ? false : to.path !== from.path ? { top: 0 } : false),
 });
 
 router.beforeEach(async (to) => {
