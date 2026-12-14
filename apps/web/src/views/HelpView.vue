@@ -52,7 +52,7 @@ function openHit(h: { docId: string; anchor: string }) {
 
   <div class="grid gap-6 lg:grid-cols-[260px_1fr]">
     <!-- Navigation -->
-    <aside class="space-y-4 lg:sticky lg:top-36 lg:max-h-[calc(100vh-10rem)] lg:self-start lg:overflow-y-auto">
+    <aside class="space-y-4 lg:sticky lg:top-36 lg:max-h-[calc(100vh-10rem)] lg:self-start lg:overflow-y-auto lg:pr-1 lg:[scrollbar-width:thin]">
       <label class="block">
         <span class="sr-only">Rechercher dans l'aide</span>
         <input

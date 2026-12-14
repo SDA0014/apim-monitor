@@ -1238,7 +1238,7 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
     <!-- Liste des canaux -->
     <p v-if="list.error.value" class="text-sm text-red-600">Erreur: {{ list.error.value.message }}</p>
     <p v-else-if="list.data.value && !list.data.value.length && !editing" class="card-surface p-5 text-sm text-slate-600 dark:text-slate-400">
-      Aucun canal configuré : personne n'est prévenu automatiquement.
+      Aucun canal actif sur cette connexion : personne n'est prévenu automatiquement. L'historique ci-dessous conserve les envois passés, y compris ceux de canaux supprimés.
     </p>
 
     <ul v-else class="space-y-3">

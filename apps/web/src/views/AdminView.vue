@@ -60,20 +60,25 @@ const list = useQuery({
 const unauthorized = computed(() => list.error.value instanceof ApiError && list.error.value.status === 401);
 
 const visibleTabs = computed(() => {
-  const items: { id: "connections" | "rules" | "maintenance" | "channels" | "thresholds" | "users" | "audit" | "config"; label: string }[] = [];
+  const items: {
+    id: "connections" | "rules" | "maintenance" | "channels" | "thresholds" | "users" | "audit" | "config";
+    label: string;
+    group: string;
+  }[] = [];
+  // Regroupés par finalité : surveillance, notifications, accès & gouvernance.
   if (canManageConnections.value) {
-    items.push({ id: "connections", label: `Connexions (${list.data.value?.length ?? 0})` });
+    items.push({ id: "connections", label: `Connexions (${list.data.value?.length ?? 0})`, group: "Surveillance" });
   }
-  items.push({ id: "rules", label: "Règles" });
-  items.push({ id: "maintenance", label: "Maintenance" });
+  items.push({ id: "rules", label: "Règles", group: "Surveillance" });
+  items.push({ id: "thresholds", label: "Seuils & SLO", group: "Surveillance" });
+  items.push({ id: "maintenance", label: "Maintenance", group: "Surveillance" });
   if (canManageChannels.value) {
-    items.push({ id: "channels", label: "Canaux" });
+    items.push({ id: "channels", label: "Canaux", group: "Notifications" });
   }
-  items.push({ id: "thresholds", label: "Seuils & SLO" });
   if (canManageUsers.value) {
-    items.push({ id: "users", label: "Utilisateurs" });
-    items.push({ id: "audit", label: "Audit" });
-    items.push({ id: "config", label: "Export / import" });
+    items.push({ id: "users", label: "Utilisateurs", group: "Accès & gouvernance" });
+    items.push({ id: "audit", label: "Audit", group: "Accès & gouvernance" });
+    items.push({ id: "config", label: "Export / import", group: "Accès & gouvernance" });
   }
   return items;
 });
@@ -219,23 +224,37 @@ function historyDays(r: TestResult): string {
   <p v-else-if="list.error.value" class="text-red-600">Erreur: {{ list.error.value.message }}</p>
 
   <template v-else-if="list.data.value">
-    <div class="mb-5 flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800" role="tablist">
-      <button
-        v-for="t in visibleTabs"
-        :key="t.id"
-        role="tab"
-        type="button"
-        :aria-selected="activeTab === t.id"
-        class="-mb-px border-b-2 px-3.5 py-2.5 text-xs font-semibold transition-colors"
-        :class="
-          activeTab === t.id
-            ? 'border-sky-600 text-sky-700 dark:border-sky-400 dark:text-sky-300'
-            : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-        "
-        @click="tab = t.id"
-      >
-        {{ t.label }}
-      </button>
+    <div class="mb-5 flex flex-wrap items-end gap-x-1 gap-y-2 border-b border-slate-200 dark:border-slate-800" role="tablist">
+      <template v-for="(t, i) in visibleTabs" :key="t.id">
+        <span
+          v-if="i > 0 && visibleTabs[i - 1]!.group !== t.group"
+          class="mx-2 mb-2.5 h-4 w-px bg-slate-200 dark:bg-slate-700"
+          aria-hidden="true"
+        />
+        <div class="flex flex-col">
+          <span
+            v-if="i === 0 || visibleTabs[i - 1]!.group !== t.group"
+            class="px-3.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500"
+          >
+            {{ t.group }}
+          </span>
+          <span v-else class="h-[15px]" aria-hidden="true" />
+          <button
+            role="tab"
+            type="button"
+            :aria-selected="activeTab === t.id"
+            class="-mb-px border-b-2 px-3.5 py-2 text-left text-xs font-semibold transition-colors"
+            :class="
+              activeTab === t.id
+                ? 'border-sky-600 text-sky-700 dark:border-sky-400 dark:text-sky-300'
+                : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            "
+            @click="tab = t.id"
+          >
+            {{ t.label }}
+          </button>
+        </div>
+      </template>
     </div>
 
     <template v-if="activeTab === 'connections' && canManageConnections">

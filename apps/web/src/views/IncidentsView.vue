@@ -216,7 +216,7 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
               </th>
               <SortHeader label="Début" :active="sort.key === 'started'" :dir="sort.dir" @sort="toggle('started')" />
               <SortHeader label="Durée" right :active="sort.key === 'duration'" :dir="sort.dir" @sort="toggle('duration')" />
-              <th scope="col" class="px-3 py-2.5 text-right font-medium"><span class="sr-only">Explorer</span></th>
+              <th scope="col" class="px-3 py-2.5 text-right font-medium">Analyse</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">

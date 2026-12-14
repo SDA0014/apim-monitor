@@ -404,6 +404,10 @@ function inspectOperationErrors(op: string) {
               </button>
             </li>
           </ul>
+          <p v-if="relevantChanges.length" class="mt-3 text-xs text-slate-500 dark:text-slate-400">
+            {{ relevantChanges.length }} changement{{ relevantChanges.length > 1 ? "s" : "" }} sur la période. Un déploiement ou une configuration juste avant la hausse d'erreurs est une piste sérieuse.
+            <template v-if="relevantChanges.length > 8">Seuls les 8 plus récents sont listés.</template>
+          </p>
         </section>
 
         <section class="card-surface p-5">

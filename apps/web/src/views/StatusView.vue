@@ -76,7 +76,8 @@ const dayBarColor = (s: "ok" | "degraded" | "down" | "no_data") => {
 };
 
 const fmtDate = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
-const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" });
+const fmtWeekday = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString("fr-FR", { weekday: "short", day: "numeric" });
+const fmtDay =(ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" });
 </script>
 
 <template>
@@ -143,7 +144,7 @@ const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(
     <section class="card-surface overflow-hidden divide-y divide-slate-100 dark:divide-slate-800">
       <div class="flex items-center justify-between bg-slate-50/70 px-5 py-2 text-[11px] font-medium text-slate-500 dark:bg-slate-950/40 dark:text-slate-400">
         <span>Services supervisés ({{ q.data.value.apis.length }})</span>
-        <span>Il y a 7 jours → Aujourd'hui</span>
+        <span>Une barre = un jour · du plus ancien au plus récent (survol : détail)</span>
       </div>
       <div v-for="a in q.data.value.apis" :key="a.apiId" class="px-5 py-3.5">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -160,7 +161,7 @@ const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(
             </span>
           </div>
           <div class="flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
-            <span class="tabular-nums">Dispo 7 j : <strong class="text-slate-900 dark:text-white">{{ (a.availability7d * 100).toFixed(2) }} %</strong></span>
+            <span class="tabular-nums">Dispo 7 j : <strong class="text-slate-900 dark:text-white">{{ ((a.availabilityPeriod ?? a.availability7d) * 100).toFixed(2) }} %</strong></span>
             <span class="tabular-nums">p95 : <strong class="text-slate-900 dark:text-white">{{ a.p95Ms }} ms</strong></span>
           </div>
         </div>
@@ -175,6 +176,9 @@ const fmtDay = (ymd: string) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(
             :class="dayBarColor(d.status)"
             :title="`${fmtDay(d.date)} · ${(d.availability * 100).toFixed(2)} % (${d.requests.toLocaleString('fr-FR')} req, ${d.errors} 5xx)`"
           />
+        </div>
+        <div class="mt-1 grid grid-cols-7 gap-1.5 text-center text-[10px] text-slate-400 dark:text-slate-500" aria-hidden="true">
+          <span v-for="d in a.days" :key="d.date" class="truncate">{{ fmtWeekday(d.date) }}</span>
         </div>
       </div>
     </section>

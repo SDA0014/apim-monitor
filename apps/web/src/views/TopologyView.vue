@@ -179,7 +179,7 @@ const inspectorOpen = computed({
         </div>
         <button
           type="button"
-          class="card-surface w-full p-4 text-left transition-all hover:border-sky-400"
+          class="card-surface w-full p-4 text-left cursor-pointer transition-all hover:border-sky-400"
           :class="selected?.kind === 'gateway' ? 'ring-2 ring-sky-500' : ''"
           @click="selected = { kind: 'gateway' }"
         >
@@ -209,7 +209,7 @@ const inspectorOpen = computed({
             v-for="a in data.apis"
             :key="a.apiId"
             type="button"
-            class="w-full rounded-xl border p-3.5 text-left transition-all hover:border-sky-400"
+            class="w-full rounded-xl border p-3.5 text-left cursor-pointer transition-all hover:border-sky-400"
             :class="[apiRing(a.health), selected?.kind === 'api' && selected.id === a.apiId ? 'ring-2 ring-sky-500' : '', isDimmed('api', a.apiId) ? 'opacity-40' : '']"
             @click="selected = { kind: 'api', id: a.apiId }"
           >
@@ -245,7 +245,7 @@ const inspectorOpen = computed({
             v-for="f in data.functionApps"
             :key="f.name"
             type="button"
-            class="card-surface w-full p-3.5 text-left transition-all hover:border-sky-400"
+            class="card-surface w-full p-3.5 text-left cursor-pointer transition-all hover:border-sky-400"
             :class="[selected?.kind === 'app' && selected.id === f.name ? 'ring-2 ring-sky-500' : '', isDimmed('app', f.name) ? 'opacity-40' : '']"
             @click="selected = { kind: 'app', id: f.name }"
           >
@@ -285,7 +285,7 @@ const inspectorOpen = computed({
             v-for="dep in data.dependencies"
             :key="`${dep.type}-${dep.name}`"
             type="button"
-            class="card-surface w-full p-3.5 text-left transition-all hover:border-sky-400"
+            class="card-surface w-full p-3.5 text-left cursor-pointer transition-all hover:border-sky-400"
             :class="[
               dep.failed ? 'border-red-200 dark:border-red-900/70' : '',
               selected?.kind === 'dep' && selected.id === dep.name ? 'ring-2 ring-sky-500' : '',
@@ -295,8 +295,8 @@ const inspectorOpen = computed({
           >
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
-                <div class="truncate text-xs font-semibold text-slate-900 dark:text-white">{{ dep.name }}</div>
-                <div v-if="dep.target" class="truncate font-mono text-[10px] text-slate-400">{{ dep.target }}</div>
+                <div class="truncate text-xs font-semibold text-slate-900 dark:text-white" :title="dep.name">{{ dep.name }}</div>
+                <div v-if="dep.target" class="truncate font-mono text-[10px] text-slate-400" :title="dep.target">{{ dep.target }}</div>
               </div>
               <span class="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                 {{ dep.type }}

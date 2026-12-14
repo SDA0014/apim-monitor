@@ -108,7 +108,10 @@ export async function metricsRoutes(
       conns.map(async (c) => {
         const svc = registry.get(c.id);
         const mList = maintenances.list(c.id);
-        const openInc = incidents.list(c.id, 100).filter((i) => !i.resolvedAt);
+        // Même repli que /incidents : une connexion de démo sans incident stocké expose ses incidents fictifs.
+        const storedInc = incidents.list(c.id, 100);
+        const knownInc = storedInc.length || c.kind !== "mock" ? storedInc : (svc?.demoIncidents?.() ?? []);
+        const openInc = knownInc.filter((i) => !i.resolvedAt);
         const connProbes = probes?.list(c.id).filter((p) => p.enabled) ?? [];
         const failingProbes = connProbes.filter((p) => p.lastOk === false).length;
         const activeGlobalMaintenance = mList.some((m) => m.active && m.apiId === null);

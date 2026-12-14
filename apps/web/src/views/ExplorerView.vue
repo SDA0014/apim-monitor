@@ -353,6 +353,18 @@ const codeBadge = (code: number) =>
       : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300";
 
 const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const hhmm = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+
+// Cinq repères horaires répartis sur l'histogramme (début des créneaux 0, 6, 12, 18 + fin du dernier).
+const histogramAxis = computed(() => {
+  const b = histogramBuckets.value;
+  if (!b.length) return [];
+  const last = b[b.length - 1]!;
+  return [
+    ...[0, 6, 12, 18].map((i) => ({ idx: i, iso: b[Math.min(i, b.length - 1)]!.startIso })),
+    { idx: b.length, iso: last.endIso },
+  ];
+});
 </script>
 
 <template>
@@ -536,6 +548,10 @@ const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour
           </div>
           <div v-else class="h-0.5 w-full bg-slate-200 dark:bg-slate-800" />
         </button>
+      </div>
+      <!-- Axe horaire : début, quart, milieu, trois quarts, fin -->
+      <div class="mt-1 flex justify-between text-[10px] tabular-nums text-slate-400 dark:text-slate-500" aria-hidden="true">
+        <span v-for="b in histogramAxis" :key="b.idx">{{ hhmm(b.iso) }}</span>
       </div>
     </div>
 
