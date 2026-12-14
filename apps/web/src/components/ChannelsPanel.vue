@@ -159,7 +159,7 @@ const form = reactive({
   fsApiKey: "",
   fsClearApiKey: false,
   fsRequesterEmail: "",
-  fsGroupId: "",
+  fsGroupId: "" as string | number,
   fsAutoResolve: true,
   fsTagsText: "",
   // Webhook sécurisé
@@ -177,9 +177,9 @@ const form = reactive({
   fsCategory: "",
   fsSubCategory: "",
   fsItemCategory: "",
-  fsDepartmentId: "",
-  fsWorkspaceId: "",
-  fsResponderId: "",
+  fsDepartmentId: "" as string | number,
+  fsWorkspaceId: "" as string | number,
+  fsResponderId: "" as string | number,
   fsCustomFieldsText: "",
   // Personnalisation Teams
   teamsTitle: "",
@@ -404,9 +404,12 @@ const fsCustomFields = computed(() => {
   return { fields, errors };
 });
 
-const optNum = (s: string) => {
-  const n = Number(s.trim());
-  return s.trim() && Number.isInteger(n) && n > 0 ? n : null;
+// Les champs <input type="number"> renvoient un nombre via v-model (ou "" s'ils sont vides) :
+// on accepte les deux pour ne jamais appeler .trim() sur un nombre (plantage du rendu → page blanche).
+const optNum = (v: string | number | null | undefined) => {
+  const s = String(v ?? "").trim();
+  const n = Number(s);
+  return s && Number.isSafeInteger(n) && n > 0 ? n : null;
 };
 
 const fsCustomization = computed<FreshserviceCustomization>(() => ({
@@ -490,7 +493,7 @@ const save = useMutation({
         .split(",")
         .map((t) => t.trim())
         .filter(Boolean);
-      const gid = form.fsGroupId.trim() ? Number(form.fsGroupId.trim()) : null;
+      const gid = optNum(form.fsGroupId);
       if (fsCustomFields.value.errors.length) {
         throw new Error(`Champ personnalisé invalide : « ${fsCustomFields.value.errors[0]} » (format : nom = valeur)`);
       }
