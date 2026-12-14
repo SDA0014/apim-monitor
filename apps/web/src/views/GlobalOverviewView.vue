@@ -2,7 +2,9 @@
 import { useQuery } from "@tanstack/vue-query";
 import { computed } from "vue";
 import { useRouter } from "vue-router";
+import ViewToggle from "../components/table/ViewToggle.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
+import { useViewMode } from "../composables/useViewMode";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
 import { selectedRange } from "../lib/range";
@@ -11,6 +13,7 @@ import type { GlobalConnectionOverview } from "../types";
 
 // Vue multi-plateformes : synthèse de chaque connexion APIM / source Azure configurée.
 const router = useRouter();
+const view = useViewMode("platforms");
 
 const q = useQuery({
   queryKey: ["global-overview", selectedRange],
@@ -84,7 +87,9 @@ const num = (v: number) => v.toLocaleString("fr-FR");
       </div>
     </div>
 
-    <div class="card-surface overflow-x-auto">
+    <div class="flex justify-end"><ViewToggle v-model="view" /></div>
+
+    <div v-if="view === 'table'" class="card-surface overflow-x-auto">
       <table class="w-full text-left text-sm">
         <thead class="bg-slate-50/70 text-[11px] uppercase tracking-wider text-slate-500 dark:bg-slate-950/40 dark:text-slate-400">
           <tr>
@@ -133,5 +138,58 @@ const num = (v: number) => v.toLocaleString("fr-FR");
         </tbody>
       </table>
     </div>
+
+    <!-- Vignettes : mêmes informations que le tableau -->
+    <ul v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="Plateformes supervisées">
+      <li
+        v-for="c in connections"
+        :key="c.id"
+        class="card-surface flex cursor-pointer flex-col gap-3 p-4 transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/50"
+        tabindex="0"
+        @click="open(c)"
+        @keydown.enter="open(c)"
+      >
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="break-words text-sm font-semibold text-slate-900 dark:text-white">{{ c.name }}</div>
+            <div v-if="c.error" class="mt-0.5 truncate text-xs text-red-600 dark:text-red-400" :title="c.error">{{ c.error }}</div>
+          </div>
+          <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium" :class="STATUS[c.status].cls">{{ STATUS[c.status].label }}</span>
+        </div>
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
+          <div class="col-span-2">
+            <dt class="text-slate-500 dark:text-slate-400">API (ok / dégr. / down)</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">
+              {{ c.healthyApis }} / <span :class="c.degradedApis ? 'text-amber-600 dark:text-amber-400' : ''">{{ c.degradedApis }}</span> /
+              <span :class="c.downApis ? 'text-red-600 dark:text-red-400' : ''">{{ c.downApis }}</span>
+            </dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Requêtes</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">{{ num(c.totalRequests) }}</dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Erreurs</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">{{ num(c.totalErrors) }}</dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Dispo</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">{{ pct(c.availability) }}</dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">p95</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">{{ c.avgP95Ms }} ms</dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Incidents</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums" :class="c.openIncidentsCount ? 'text-red-600 dark:text-red-400' : ''">{{ c.openIncidentsCount }}</dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Sondes KO</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums" :class="c.failingProbes ? 'text-red-600 dark:text-red-400' : ''">{{ c.failingProbes }} / {{ c.probesTotal }}</dd>
+          </div>
+        </dl>
+      </li>
+    </ul>
   </div>
 </template>

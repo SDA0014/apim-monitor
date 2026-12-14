@@ -28,6 +28,40 @@
   td, th {
     font-variant-numeric: tabular-nums;
   }
+
+  /* Filet de sécurité : le contenu d'un conteneur à défilement horizontal ne doit jamais élargir la page. */
+  body {
+    overflow-x: clip;
+  }
+}
+
+/* Barres de défilement horizontales discrètes (tableaux) ; masquées pour les onglets, avec un fondu sur les bords. */
+.overflow-x-auto {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(148 163 184 / 0.45) transparent;
+  contain: paint;
+}
+.scroll-hint {
+  scrollbar-width: none;
+  contain: paint;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1rem, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1rem, #000 calc(100% - 1.5rem), transparent 100%);
+}
+.scroll-hint::-webkit-scrollbar {
+  display: none;
+}
+/* Même effet, uniquement sur petit écran (les onglets passent à la ligne au-delà). */
+@media (max-width: 767px) {
+  .scroll-hint-sm {
+    scrollbar-width: none;
+    overflow-x: auto;
+    contain: paint;
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 0.75rem, #000 calc(100% - 1.5rem), transparent 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 0.75rem, #000 calc(100% - 1.5rem), transparent 100%);
+  }
+  .scroll-hint-sm::-webkit-scrollbar {
+    display: none;
+  }
 }
 
 /* Respecte le réglage système "réduire les animations". */

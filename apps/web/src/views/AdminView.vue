@@ -224,17 +224,17 @@ function historyDays(r: TestResult): string {
   <p v-else-if="list.error.value" class="text-red-600">Erreur: {{ list.error.value.message }}</p>
 
   <template v-else-if="list.data.value">
-    <div class="mb-5 flex flex-wrap items-end gap-x-1 gap-y-2 border-b border-slate-200 dark:border-slate-800" role="tablist">
+    <div class="scroll-hint-sm mb-5 flex flex-nowrap items-end gap-x-1 border-b md:flex-wrap md:gap-y-2 border-slate-200 dark:border-slate-800" role="tablist">
       <template v-for="(t, i) in visibleTabs" :key="t.id">
         <span
           v-if="i > 0 && visibleTabs[i - 1]!.group !== t.group"
-          class="mx-2 mb-2.5 h-4 w-px bg-slate-200 dark:bg-slate-700"
+          class="mx-2 mb-2.5 h-4 w-px shrink-0 bg-slate-200 dark:bg-slate-700"
           aria-hidden="true"
         />
-        <div class="flex flex-col">
+        <div class="flex shrink-0 flex-col">
           <span
             v-if="i === 0 || visibleTabs[i - 1]!.group !== t.group"
-            class="px-3.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500"
+            class="px-3.5 text-[10px] font-semibold uppercase tracking-wider whitespace-nowrap text-slate-400 dark:text-slate-500"
           >
             {{ t.group }}
           </span>
@@ -243,7 +243,7 @@ function historyDays(r: TestResult): string {
             role="tab"
             type="button"
             :aria-selected="activeTab === t.id"
-            class="-mb-px border-b-2 px-3.5 py-2 text-left text-xs font-semibold transition-colors"
+            class="-mb-px whitespace-nowrap border-b-2 px-3.5 py-2 text-left text-xs font-semibold transition-colors"
             :class="
               activeTab === t.id
                 ? 'border-sky-600 text-sky-700 dark:border-sky-400 dark:text-sky-300'

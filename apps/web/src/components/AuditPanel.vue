@@ -5,11 +5,14 @@ import { admin } from "../lib/api";
 import type { AuditCategory, AuditStatus } from "../types";
 import Icon from "./layout/Icon.vue";
 import SearchBox from "./table/SearchBox.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
+import { useViewMode } from "../composables/useViewMode";
 
 const category = ref<AuditCategory | "all">("all");
 const status = ref<AuditStatus | "all">("all");
 const q = ref("");
 const page = ref(0);
+const view = useViewMode("audit");
 const pageSize = 50;
 const expandedId = ref<string | null>(null);
 const exportErr = ref("");
@@ -144,6 +147,7 @@ async function handleExport() {
       </div>
 
       <div class="flex items-center gap-2">
+        <ViewToggle v-model="view" />
         <button
           type="button"
           class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -166,8 +170,8 @@ async function handleExport() {
     <p v-if="exportErr" class="text-xs text-red-600 dark:text-red-400">{{ exportErr }}</p>
 
     <!-- Tableau du journal -->
-    <div class="card-surface overflow-x-auto">
-      <table class="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+    <div class="card-surface" :class="view === 'table' ? 'overflow-x-auto' : ''">
+      <table v-if="view === 'table'" class="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
         <thead class="bg-slate-50/70 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-900/60 dark:text-slate-400">
           <tr>
             <th class="px-4 py-3">Date</th>
@@ -235,6 +239,31 @@ async function handleExport() {
           </tr>
         </tbody>
       </table>
+
+      <!-- Vignettes -->
+      <ul v-else class="grid gap-3 p-3 sm:grid-cols-2" aria-label="Journal d'audit">
+        <li v-if="!items.length" class="col-span-full py-6 text-center text-xs text-slate-400">
+          {{ auditQ.isPending.value ? "Chargement du journal…" : "Aucun événement d'audit pour ces filtres." }}
+        </li>
+        <li v-for="e in items" :key="e.id" class="flex min-w-0 flex-col gap-2 break-words rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="CAT_BADGE[e.category]?.cls">{{ CAT_BADGE[e.category]?.label ?? e.category }}</span>
+            <span class="rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="e.status === 'ok' ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300' : 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300'">{{ e.status === "ok" ? "OK" : "Échec" }}</span>
+          </div>
+          <p class="font-medium text-slate-800 dark:text-slate-200">{{ e.summary }}</p>
+          <div class="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+            <code class="break-all font-mono">{{ e.action }}</code>
+            <span v-if="e.targetName || e.targetId" class="break-all">· {{ e.targetName ?? e.targetId }}</span>
+            <button v-if="e.meta" type="button" class="text-sky-600 hover:underline dark:text-sky-400" @click="expandedId = expandedId === e.id ? null : e.id">{{ expandedId === e.id ? "Masquer détails" : "Détails" }}</button>
+          </div>
+          <pre v-if="expandedId === e.id && e.meta" class="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-2 font-mono text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">{{ JSON.stringify(e.meta, null, 2) }}</pre>
+          <div class="mt-auto text-[11px] text-slate-500 dark:text-slate-400">
+            <span class="font-semibold text-slate-900 dark:text-white">{{ e.actorName }}</span> ({{ e.actorRole }})
+            <span class="block break-all font-mono">{{ e.actorEmail ?? e.authMode }}<span v-if="e.ip"> · {{ e.ip }}</span></span>
+            <span class="block font-mono">{{ fmtDate(e.at) }}</span>
+          </div>
+        </li>
+      </ul>
 
       <!-- Pagination -->
       <div

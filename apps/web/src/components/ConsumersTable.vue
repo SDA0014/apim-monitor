@@ -2,6 +2,8 @@
 import { computed, ref } from "vue";
 import type { ConsumerSummary } from "../types";
 import SearchBox from "./table/SearchBox.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
+import { useViewMode } from "../composables/useViewMode";
 
 const props = withDefaults(
   defineProps<{
@@ -13,6 +15,7 @@ const props = withDefaults(
 );
 
 const q = ref("");
+const view = useViewMode("consumers");
 const sortBy = ref<"requests" | "errors" | "errors429" | "errorsAuth" | "p95Ms">("requests");
 
 const totals = computed(() => {
@@ -61,6 +64,7 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
         </div>
         <div class="flex items-center gap-2 text-xs">
           <span class="text-slate-500 dark:text-slate-400">Trier par :</span>
+          <ViewToggle v-model="view" />
           <select v-model="sortBy" aria-label="Trier les consommateurs" class="input-surface h-8 px-2.5 text-xs font-medium">
             <option value="requests">Volume de requêtes</option>
             <option value="errors429">429 Throttling</option>
@@ -76,7 +80,7 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
         Aucun consommateur détecté sur cette plage.
       </p>
 
-      <div v-else class="overflow-x-auto">
+      <div v-else-if="view === 'table' || compact" class="overflow-x-auto">
         <table class="w-full min-w-[720px] text-xs">
           <thead class="border-b border-slate-200 text-left text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <tr>
@@ -135,6 +139,28 @@ const fmt = (n: number) => n.toLocaleString("fr-FR");
           </tbody>
         </table>
       </div>
+      <ul v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="Consommateurs">
+        <li v-for="c in rows" :key="c.subscription" class="flex flex-col gap-2 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+          <div class="min-w-0">
+            <div class="break-all font-mono text-sm font-semibold text-slate-900 dark:text-white">{{ c.subscription }}</div>
+            <div class="text-slate-500 dark:text-slate-400">{{ c.product ?? "—" }}</div>
+          </div>
+          <div class="flex items-center gap-2">
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+              <div class="h-full rounded-full bg-sky-500" :style="{ width: `${Math.max(3, c.share * 100)}%` }" />
+            </div>
+            <span class="font-medium tabular-nums">{{ fmt(c.requests) }}</span>
+            <span class="tabular-nums text-slate-400">({{ (c.share * 100).toFixed(1) }}%)</span>
+          </div>
+          <dl class="grid grid-cols-3 gap-x-3 gap-y-2">
+            <div><dt class="text-slate-500 dark:text-slate-400">429</dt><dd class="mt-0.5 font-semibold tabular-nums" :class="c.errors429 > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-slate-400'">{{ fmt(c.errors429) }}</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">401 / 403</dt><dd class="mt-0.5 font-semibold tabular-nums" :class="c.errorsAuth > 0 ? 'text-red-700 dark:text-red-300' : 'text-slate-400'">{{ fmt(c.errorsAuth) }}</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">p95</dt><dd class="mt-0.5 font-semibold tabular-nums">{{ c.p95Ms }} ms</dd></div>
+            <div class="col-span-2"><dt class="text-slate-500 dark:text-slate-400">Erreurs</dt><dd class="mt-0.5 font-semibold tabular-nums" :class="c.errorRate >= 0.02 ? 'text-red-600 dark:text-red-400' : ''">{{ fmt(c.errors) }} ({{ (c.errorRate * 100).toFixed(2) }}%)</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">IPs</dt><dd class="mt-0.5 tabular-nums">{{ c.distinctIps }}<span v-if="c.topIp" class="block break-all font-mono text-[10px] text-slate-400">{{ c.topIp }}</span></dd></div>
+          </dl>
+        </li>
+      </ul>
     </div>
   </div>
 </template>

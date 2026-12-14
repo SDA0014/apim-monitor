@@ -9,6 +9,8 @@ import ConsumersTable from "../components/ConsumersTable.vue";
 import HealthBadge from "../components/HealthBadge.vue";
 import Icon from "../components/layout/Icon.vue";
 import SearchBox from "../components/table/SearchBox.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
+import { useViewMode } from "../composables/useViewMode";
 import TimeSeriesChart from "../components/TimeSeriesChart.vue";
 import TraceDrawer from "../components/TraceDrawer.vue";
 import KpiCard from "../components/ui/KpiCard.vue";
@@ -112,6 +114,7 @@ const totalCodes = computed(() => Math.max(1, (codes.data.value ?? []).reduce((a
 const maxCount = computed(() => Math.max(1, ...(codes.data.value ?? []).map((c) => c.count)));
 const codeColor = (code: number) => (code >= 500 ? "bg-red-500" : code >= 400 ? "bg-amber-500" : "bg-emerald-500");
 const fmtTime = (iso: string) => new Date(iso).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+const view = useViewMode("api-detail");
 const hhmmss = (iso: string) => new Date(iso).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const fmt = (n: number) => n.toLocaleString("fr-FR");
 
@@ -430,9 +433,12 @@ function inspectOperationErrors(op: string) {
     <div v-else-if="tab === 'operations'" class="card-surface p-5">
       <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h2 class="text-sm font-semibold text-slate-900 dark:text-white">Opérations (les plus en erreur d'abord)</h2>
-        <SearchBox v-model="opQuery" label="Filtrer les opérations" placeholder="Filtrer une opération…" />
+        <div class="flex flex-wrap items-center gap-2">
+          <SearchBox v-model="opQuery" label="Filtrer les opérations" placeholder="Filtrer une opération…" />
+          <ViewToggle v-model="view" />
+        </div>
       </div>
-      <div class="overflow-x-auto">
+      <div v-if="view === 'table'" class="overflow-x-auto">
         <table class="w-full min-w-[680px] text-sm">
           <thead class="border-b border-slate-200 text-left text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <tr>
@@ -485,6 +491,29 @@ function inspectOperationErrors(op: string) {
           </tbody>
         </table>
       </div>
+      <ul v-else class="grid gap-3 sm:grid-cols-2" aria-label="Opérations">
+        <li v-for="o in filteredOps" :key="o.operation" class="flex flex-col gap-2 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+          <div class="min-w-0 break-all font-mono text-xs font-medium">
+            {{ o.operation }}
+            <span
+              v-if="anomalyMap.get(o.operation)"
+              class="ml-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+              :class="anomalyMap.get(o.operation)!.severity === 'down' ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300' : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'"
+            >
+              Anomalie 15m ({{ (anomalyMap.get(o.operation)!.errorRate * 100).toFixed(1) }}%)
+            </span>
+          </div>
+          <dl class="grid grid-cols-3 gap-x-3 gap-y-2 text-xs">
+            <div><dt class="text-slate-500 dark:text-slate-400">Req.</dt><dd class="mt-0.5 font-semibold tabular-nums">{{ fmt(o.requests) }}</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">4xx</dt><dd class="mt-0.5 font-semibold tabular-nums text-slate-600 dark:text-slate-300">{{ fmt(o.errors4xx) }}</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">5xx</dt><dd class="mt-0.5 font-semibold tabular-nums" :class="o.errors ? 'text-red-600 dark:text-red-400' : ''">{{ fmt(o.errors) }}</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">Taux 5xx</dt><dd class="mt-0.5 font-semibold tabular-nums" :class="o.errorRate > 0.02 ? 'text-red-600 dark:text-red-400' : ''">{{ (o.errorRate * 100).toFixed(2) }} %</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">p95 total</dt><dd class="mt-0.5 font-semibold tabular-nums">{{ o.p95Ms }} ms</dd></div>
+            <div><dt class="text-slate-500 dark:text-slate-400">Back / APIM</dt><dd class="mt-0.5 tabular-nums text-slate-600 dark:text-slate-300">{{ o.backendP95Ms ?? o.p95Ms }} / {{ o.gatewayP95Ms ?? 0 }} ms</dd></div>
+          </dl>
+          <button type="button" class="mt-auto self-start rounded px-2 py-0.5 text-xs font-medium text-sky-700 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-950/60" @click="inspectOperationErrors(o.operation)">Erreurs</button>
+        </li>
+      </ul>
     </div>
 
     <!-- Onglet 2bis: Consommateurs / Subscriptions -->
@@ -518,13 +547,14 @@ function inspectOperationErrors(op: string) {
           </button>
         </div>
         <SearchBox v-model="opQuery" label="Filtrer par opération ou CorrelationId" placeholder="Opération ou CorrelationId…" />
+        <ViewToggle v-model="view" />
       </div>
 
       <p v-if="requestsQ.isPending.value" class="text-sm text-slate-500">Chargement…</p>
       <p v-else-if="!requestsQ.data.value?.length" class="py-6 text-center text-sm text-slate-500 dark:text-slate-400">
         Aucune requête ne correspond sur cette plage.
       </p>
-      <div v-else class="overflow-x-auto">
+      <div v-else-if="view === 'table'" class="overflow-x-auto">
         <table class="w-full min-w-[720px] text-xs">
           <thead class="border-b border-slate-200 text-left text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <tr>
@@ -564,6 +594,29 @@ function inspectOperationErrors(op: string) {
           </tbody>
         </table>
       </div>
+      <ul v-else class="grid gap-3 sm:grid-cols-2" aria-label="Requêtes récentes">
+        <li
+          v-for="r in requestsQ.data.value"
+          :key="r.correlationId + r.time"
+          class="flex cursor-pointer flex-col gap-1.5 rounded-lg border border-slate-200 p-3 text-xs transition-colors hover:bg-sky-50/60 dark:border-slate-800 dark:hover:bg-sky-950/30"
+          @click="activeCorrelationId = r.correlationId"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2 font-mono">
+            <span>
+              <span
+                class="rounded px-1.5 py-0.5 font-semibold"
+                :class="r.responseCode >= 500 ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300' : r.responseCode >= 400 ? 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'"
+              >{{ r.responseCode }}</span>
+              <span v-if="r.backendResponseCode !== null" class="ml-1 text-slate-400">→ {{ r.backendResponseCode }}</span>
+            </span>
+            <span class="tabular-nums text-slate-500 dark:text-slate-400">{{ hhmmss(r.time) }}</span>
+          </div>
+          <div class="break-all font-mono font-medium">{{ r.operation }}</div>
+          <div class="tabular-nums"><span class="font-medium">{{ r.totalTimeMs }} ms</span> <span class="text-slate-400">(APIM {{ r.gatewayTimeMs }} / Back {{ r.backendTimeMs }})</span></div>
+          <p v-if="r.errorMessage ?? r.errorReason" class="text-slate-600 dark:text-slate-300">{{ r.errorMessage ?? r.errorReason }}</p>
+          <span class="font-mono text-sky-700 underline dark:text-sky-400">{{ r.correlationId.slice(0, 8) }}…</span>
+        </li>
+      </ul>
     </div>
   </template>
 

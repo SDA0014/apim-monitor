@@ -6,6 +6,8 @@ import { admin } from "../lib/api";
 import { ROLE_META } from "../lib/auth";
 import type { AdminConnection, SsoTestResult, UserDto, UserRole } from "../types";
 import Icon from "./layout/Icon.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
+import { useViewMode } from "../composables/useViewMode";
 
 const props = defineProps<{ connections: AdminConnection[] }>();
 const qc = useQueryClient();
@@ -94,6 +96,7 @@ const usersQ = useQuery({ queryKey: ["admin-users"], queryFn: admin.users });
 const showForm = ref(false);
 const editingId = ref<string | null>(null);
 const errMsg = ref("");
+const view = useViewMode("users");
 const okMsg = ref("");
 
 const form = reactive({
@@ -437,7 +440,8 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
     <p v-if="okMsg" class="rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">{{ okMsg }}</p>
 
     <!-- Table des utilisateurs -->
-    <div class="card-surface overflow-x-auto">
+    <div class="flex justify-end"><ViewToggle v-model="view" /></div>
+    <div v-if="view === 'table'" class="card-surface overflow-x-auto">
       <table class="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
         <thead class="bg-slate-50/70 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-900/60 dark:text-slate-400">
           <tr>
@@ -514,5 +518,38 @@ const fmtDate = (iso: string | null) => (iso ? new Date(iso).toLocaleString("fr-
         </tbody>
       </table>
     </div>
+
+    <!-- Vignettes -->
+    <ul v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="Utilisateurs">
+      <li v-for="u in usersQ.data.value ?? []" :key="u.id" class="card-surface flex flex-col gap-2 p-4 text-xs">
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <p class="font-semibold text-slate-900 dark:text-white">{{ u.displayName }}</p>
+            <p class="break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">{{ u.email }}</p>
+          </div>
+          <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold" :class="ROLE_META[u.role].badge">{{ ROLE_META[u.role].label }}</span>
+        </div>
+        <dl class="grid grid-cols-2 gap-x-3 gap-y-2">
+          <div><dt class="text-slate-500 dark:text-slate-400">Source</dt><dd class="mt-0.5">{{ u.provider === "microsoft" ? "Microsoft Entra" : u.provider === "entra_header" ? "Easy Auth" : "Démo" }}</dd></div>
+          <div><dt class="text-slate-500 dark:text-slate-400">Dernière connexion</dt><dd class="mt-0.5">{{ fmtDate(u.lastLoginAt) }}</dd></div>
+          <div class="col-span-2"><dt class="text-slate-500 dark:text-slate-400">Périmètre connexions</dt><dd class="mt-0.5"><span v-if="u.allowedConnections.length === 0" class="text-slate-400">Toutes</span><span v-else>{{ u.allowedConnections.map(connName).join(", ") }}</span></dd></div>
+        </dl>
+        <div class="mt-auto flex flex-wrap items-center gap-1 pt-1">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+            :class="u.active ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300' : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'"
+            @click="toggleActive.mutate(u)"
+          >
+            <Icon v-if="u.active" name="check" class="h-3 w-3" />
+            {{ u.active ? "Actif" : "Désactivé" }}
+          </button>
+          <span class="flex-1" />
+          <button type="button" class="rounded-md px-2 py-1 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white" @click="startEdit(u)">Modifier</button>
+          <button type="button" class="rounded-md px-2 py-1 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white" title="Révoquer toutes les sessions" @click="revoke.mutate(u.id)">Révoquer</button>
+          <button type="button" class="rounded-md px-2 py-1 font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40" @click="confirmRemove(u)">Supprimer</button>
+        </div>
+      </li>
+    </ul>
   </section>
 </template>

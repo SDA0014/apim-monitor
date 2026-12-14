@@ -8,10 +8,12 @@ import PostmortemDrawer from "../components/PostmortemDrawer.vue";
 import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
 import SortHeader from "../components/table/SortHeader.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
 import KpiCard from "../components/ui/KpiCard.vue";
 import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { useRouteQuery, useSort } from "../composables/useRouteQuery";
+import { useViewMode } from "../composables/useViewMode";
 import { api } from "../lib/api";
 import { CHANGE_BADGE_CLASS, CHANGE_ICON_NAME, CHANGE_LABEL, concerns, whereOf } from "../lib/changes";
 import { connectionId } from "../lib/connection";
@@ -26,6 +28,7 @@ const severity = useRouteQuery<"all" | "down" | "degraded">("severity", "all", [
 const q = useRouteQuery("q", "");
 const { state: sort, toggle } = useSort(["state", "api", "severity", "started", "duration"] as const, "state", "asc");
 
+const view = useViewMode("incidents");
 const hasConn = computed(() => Boolean(connectionId.value));
 const { data, isPending, error } = useQuery({
   queryKey: ["incidents", connectionId],
@@ -191,6 +194,7 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
         />
         <div class="ml-auto flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
           <span aria-live="polite" class="tabular-nums">{{ rows.length }} / {{ all.length }}</span>
+          <ViewToggle v-model="view" />
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
@@ -203,7 +207,7 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
         </div>
       </div>
 
-      <div class="card-surface overflow-x-auto">
+      <div v-if="view === 'table'" class="card-surface overflow-x-auto">
         <table class="w-full min-w-[820px] text-sm">
           <caption class="sr-only">Incidents, triables par colonne</caption>
           <thead class="border-b border-slate-200 bg-slate-50/80 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
@@ -289,6 +293,67 @@ const sevLabel = (i: Incident) => (i.health === "down" ? "En panne" : "Dégradé
           </tbody>
         </table>
       </div>
+
+      <!-- Vignettes : mêmes informations que le tableau, sans défilement horizontal -->
+      <ul v-else class="grid gap-3 sm:grid-cols-2" aria-label="Incidents">
+        <li v-for="i in rows" :key="i.id" class="card-surface flex flex-col gap-2.5 p-4" :class="i.resolvedAt ? 'text-slate-500 dark:text-slate-400' : ''">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span v-if="!i.resolvedAt" class="inline-flex items-center gap-1.5 text-xs font-semibold text-red-700 dark:text-red-400">
+              <span class="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+              En cours
+            </span>
+            <span v-else class="inline-flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-400">
+              <Icon name="check" class="h-3.5 w-3.5" />
+              Résolu
+            </span>
+            <span class="rounded-full px-2 py-0.5 text-xs font-medium" :class="sevClass(i)">{{ sevLabel(i) }}</span>
+          </div>
+          <div class="min-w-0">
+            <span v-if="i.apiId === SCOPE" class="text-sm italic">Source de données</span>
+            <RouterLink v-else :to="{ name: 'api', params: { apiId: i.apiId } }" class="break-all font-mono text-sm font-semibold text-sky-700 hover:underline dark:text-sky-400">
+              {{ i.apiId }}
+            </RouterLink>
+            <div class="mt-0.5 text-sm">{{ reasonLabel(i.reason) }}</div>
+          </div>
+          <ul v-if="beforeIncident(i).length" class="space-y-1">
+            <li v-for="c in beforeIncident(i)" :key="c.id" class="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+              <span class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium" :class="CHANGE_BADGE_CLASS[c.kind]">
+                <Icon :name="CHANGE_ICON_NAME[c.kind]" class="h-3 w-3" />
+                {{ CHANGE_LABEL[c.kind] }}
+              </span>
+              <span class="tabular-nums">{{ hhmm(c.time) }}</span>
+              <span>· {{ whereOf(c) }}</span>
+            </li>
+          </ul>
+          <dl class="grid grid-cols-2 gap-x-4 text-xs">
+            <div>
+              <dt class="text-slate-500 dark:text-slate-400">Début</dt>
+              <dd class="mt-0.5 font-medium tabular-nums">{{ fmtDate(i.startedAt) }}</dd>
+            </div>
+            <div>
+              <dt class="text-slate-500 dark:text-slate-400">Durée</dt>
+              <dd class="mt-0.5 font-medium tabular-nums">{{ duration(i) }}</dd>
+            </div>
+          </dl>
+          <div class="mt-auto flex flex-wrap items-center gap-1 pt-1">
+            <button type="button" class="rounded-md px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800" @click="reportIncidentId = i.id">
+              Post-mortem
+            </button>
+            <RouterLink
+              v-if="i.apiId !== SCOPE"
+              :to="{ path: '/explorer', query: { api: i.apiId, status: 'errors', range: '24h' } }"
+              class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50 dark:text-sky-400 dark:hover:bg-sky-950/60"
+            >
+              Erreurs
+              <Icon name="arrowUpRight" class="h-3 w-3" />
+            </RouterLink>
+          </div>
+        </li>
+        <li v-if="!rows.length" class="card-surface col-span-full p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+          Aucun incident ne correspond.
+          <button v-if="filtersActive" type="button" class="ml-1 font-medium text-sky-700 hover:underline dark:text-sky-400" @click="resetFilters">Réinitialiser les filtres</button>
+        </li>
+      </ul>
     </template>
   </template>
 

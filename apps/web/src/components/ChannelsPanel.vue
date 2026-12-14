@@ -17,6 +17,8 @@ import type {
   TeamsChannelConfig,
 } from "../types";
 import AlertScheduleConfig from "./AlertScheduleConfig.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
+import { useViewMode } from "../composables/useViewMode";
 import FreshservicePreview from "./FreshservicePreview.vue";
 import TeamsCardPreview from "./TeamsCardPreview.vue";
 
@@ -26,6 +28,7 @@ const qc = useQueryClient();
 const list = useQuery({ queryKey: ["admin-channels"], queryFn: admin.channels, retry: false });
 const logFilter = ref<"all" | "ok" | "error">("all");
 const logChannelFilter = ref("");
+const logView = useViewMode("channel-logs");
 const logsQ = useQuery({
   queryKey: ["admin-channel-logs", logChannelFilter, logFilter],
   queryFn: () =>
@@ -1388,6 +1391,7 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
               {{ opt === "all" ? "Tous" : opt === "ok" ? "Succès" : "Échecs" }}
             </button>
           </div>
+          <ViewToggle v-model="logView" />
           <button
             type="button"
             class="h-7 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
@@ -1402,7 +1406,7 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
       <p v-else-if="!(logsQ.data.value ?? []).length" class="text-xs text-slate-500 dark:text-slate-400">
         Aucun envoi enregistré pour le moment.
       </p>
-      <div v-else class="overflow-x-auto">
+      <div v-else-if="logView === 'table'" class="overflow-x-auto">
         <table class="w-full text-left text-xs">
           <thead class="border-b border-slate-200 text-[11px] uppercase text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <tr>
@@ -1437,6 +1441,17 @@ const field = "input-surface mt-1 w-full px-2.5 py-1.5 text-sm";
           </tbody>
         </table>
       </div>
+      <ul v-else class="grid gap-2 sm:grid-cols-2" aria-label="Historique des envois">
+        <li v-for="l in logsQ.data.value" :key="l.id" class="flex flex-col gap-1 rounded-lg border border-slate-200 p-3 text-xs dark:border-slate-800">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-medium text-slate-800 dark:text-slate-200">{{ l.channelName }} <span class="text-[10px] uppercase text-slate-400">{{ l.channelKind }}</span></span>
+            <span class="rounded-full px-2 py-0.5 text-[10px] font-semibold" :class="l.ok ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300' : 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300'">{{ l.ok ? "Envoyé" : "Échec" }}</span>
+          </div>
+          <p class="text-slate-700 dark:text-slate-300">{{ l.summary }}</p>
+          <p v-if="l.errorMessage" class="font-mono text-[11px] text-red-600 dark:text-red-400">{{ l.errorMessage }}</p>
+          <p class="font-mono text-[11px] text-slate-500 dark:text-slate-400"><span class="tabular-nums">{{ fmtDate(l.sentAt) }}</span> · {{ l.eventType }}</p>
+        </li>
+      </ul>
     </section>
   </section>
 </template>

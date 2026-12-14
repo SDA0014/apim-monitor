@@ -1,6 +1,7 @@
 <script setup lang="ts">
 export type IconName =
   | "grid"
+  | "list"
   | "alert"
   | "changes"
   | "settings"
@@ -38,6 +39,7 @@ defineProps<{ name: IconName }>();
 
 const PATHS: Record<IconName, string> = {
   grid: "M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z",
+  list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
   alert: "M12 3 2 20h20L12 3zM12 10v4M12 17.5v.01",
   changes: "M12 3v6M12 15v6M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM5 12H3M21 12h-2",
   settings: "M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M16 4v4M10 10v4M18 16v4",

@@ -137,7 +137,7 @@ const ghostBtn =
 
     <!-- Ligne 2 : Navigation par onglets épurée -->
     <div class="border-t border-slate-100 dark:border-slate-800/80">
-      <nav aria-label="Navigation principale" class="mx-auto -mb-px flex h-10 max-w-7xl items-center gap-1 overflow-x-auto px-4 sm:px-6 lg:px-8">
+      <nav aria-label="Navigation principale" class="scroll-hint mx-auto -mb-px flex h-10 max-w-7xl items-center gap-1 overflow-x-auto px-4 sm:px-6 lg:px-8">
         <RouterLink
           v-for="l in links"
           :key="l.to"

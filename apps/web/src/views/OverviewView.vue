@@ -8,11 +8,13 @@ import Icon from "../components/layout/Icon.vue";
 import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
 import SortHeader from "../components/table/SortHeader.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
 import KpiCard from "../components/ui/KpiCard.vue";
 import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import Sparkline from "../components/ui/Sparkline.vue";
 import { useRouteQuery, useSort } from "../composables/useRouteQuery";
+import { useViewMode } from "../composables/useViewMode";
 import { api } from "../lib/api";
 import { CHANGE_BADGE_CLASS, CHANGE_ICON_NAME, CHANGE_LABEL, whereOf } from "../lib/changes";
 import { connectionId } from "../lib/connection";
@@ -29,6 +31,7 @@ const healthFilter = useRouteQuery<"all" | Health>("health", "all", ["all", "dow
 const KEYS = ["apiId", "health", "availability", "requests", "errors4xx", "errors", "p95Ms"] as const;
 const { state: sort, toggle } = useSort(KEYS, "health", "asc");
 
+const view = useViewMode("overview");
 const hasConn = computed(() => Boolean(connectionId.value));
 const { data, isPending, error } = useQuery({
   queryKey: ["overview", connectionId, range],
@@ -224,6 +227,7 @@ const fmtDelta = (d: number | null) => {
       />
       <div class="ml-auto flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
         <span aria-live="polite" class="tabular-nums">{{ rows.length }} / {{ all.length }} API</span>
+        <ViewToggle v-model="view" />
         <button
           type="button"
           class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -237,7 +241,7 @@ const fmtDelta = (d: number | null) => {
     </div>
 
     <!-- Tableau principal des APIs -->
-    <div class="card-surface overflow-x-auto">
+    <div v-if="view === 'table'" class="card-surface overflow-x-auto">
       <table class="w-full min-w-[820px] text-sm">
         <caption class="sr-only">API supervisées, triables par colonne</caption>
         <thead class="border-b border-slate-200 bg-slate-50/80 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
@@ -329,6 +333,70 @@ const fmtDelta = (d: number | null) => {
         </tbody>
       </table>
     </div>
+
+    <!-- Vignettes : mêmes informations que le tableau, lisibles sans défilement horizontal -->
+    <ul v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="API supervisées">
+      <li v-for="a in rows" :key="a.apiId" class="card-surface flex flex-col gap-3 p-4">
+        <div class="flex items-start justify-between gap-2">
+          <RouterLink :to="{ name: 'api', params: { apiId: a.apiId } }" class="min-w-0 break-all font-mono text-sm font-semibold text-sky-700 hover:underline dark:text-sky-400">
+            {{ a.apiId }}
+          </RouterLink>
+          <HealthBadge :health="a.health" :reason="a.healthReason" />
+        </div>
+        <div v-if="inMaintenance(a.apiId) || a.failingOperations?.length" class="flex flex-wrap items-center gap-1.5">
+          <span v-if="inMaintenance(a.apiId)" class="rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-800 dark:bg-sky-950 dark:text-sky-300">Maintenance</span>
+          <RouterLink
+            v-if="a.failingOperations?.length"
+            :to="{ name: 'api', params: { apiId: a.apiId }, query: { tab: 'operations' } }"
+            class="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800 hover:underline dark:bg-amber-950/70 dark:text-amber-300"
+          >
+            {{ a.failingOperations[0]!.operation }} · {{ (a.failingOperations[0]!.errorRate * 100).toFixed(1) }}%
+          </RouterLink>
+        </div>
+        <Sparkline :values="a.sparkline" :health="a.health" />
+        <dl class="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Dispo.</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums" :class="a.availability < sloTarget ? 'text-red-600 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'">
+              {{ (a.availability * 100).toFixed(2) }} %
+            </dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">Requêtes</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">
+              {{ fmt(a.requests) }}
+              <span v-if="fmtDelta(a.trafficDelta)" class="ml-1 rounded px-1 py-0.5 text-[10px] font-medium" :class="(a.trafficDelta ?? 0) < -0.5 ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'">{{ fmtDelta(a.trafficDelta) }}</span>
+            </dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">4xx</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums text-slate-700 dark:text-slate-300">{{ fmt(a.errors4xx) }}</dd>
+          </div>
+          <div>
+            <dt class="text-slate-500 dark:text-slate-400">5xx (taux)</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums" :class="a.errors ? 'text-red-600 dark:text-red-400' : 'text-slate-700 dark:text-slate-300'">
+              {{ fmt(a.errors) }}
+              <span class="text-[11px] font-normal" :class="a.errorRate > 0.02 ? 'text-red-600 dark:text-red-400' : 'text-slate-400 dark:text-slate-500'">({{ (a.errorRate * 100).toFixed(2) }} %)</span>
+            </dd>
+          </div>
+          <div class="col-span-2">
+            <dt class="text-slate-500 dark:text-slate-400">p95 (total / backend)</dt>
+            <dd class="mt-0.5 font-semibold tabular-nums">{{ a.p95Ms }} ms <span class="text-[11px] font-normal text-slate-400 dark:text-slate-500">/ {{ a.backendP95Ms }} ms</span></dd>
+          </div>
+        </dl>
+        <RouterLink
+          :to="{ path: '/explorer', query: { api: a.apiId, status: a.errors || a.errors4xx ? 'errors' : 'all', range } }"
+          class="mt-auto inline-flex items-center gap-1 self-start rounded-md px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+        >
+          Logs
+          <Icon name="arrowUpRight" class="h-3 w-3" />
+        </RouterLink>
+      </li>
+      <li v-if="!rows.length" class="card-surface col-span-full p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+        Aucune API ne correspond aux filtres.
+        <button v-if="filtersActive" type="button" class="ml-1 font-medium text-sky-700 hover:underline dark:text-sky-400" @click="resetFilters">Réinitialiser</button>
+      </li>
+    </ul>
 
     <!-- Section inférieure : Règles & Incidents + Changements 24h -->
     <div class="mt-6 grid gap-4 lg:grid-cols-2">

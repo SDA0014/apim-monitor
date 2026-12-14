@@ -6,10 +6,12 @@ import { RouterLink } from "vue-router";
 import Icon from "../components/layout/Icon.vue";
 import FilterChips from "../components/table/FilterChips.vue";
 import SearchBox from "../components/table/SearchBox.vue";
+import ViewToggle from "../components/table/ViewToggle.vue";
 import TraceDrawer from "../components/TraceDrawer.vue";
 import NoConnectionState from "../components/ui/NoConnectionState.vue";
 import SkeletonBlock from "../components/ui/SkeletonBlock.vue";
 import { useRouteQuery } from "../composables/useRouteQuery";
+import { useViewMode } from "../composables/useViewMode";
 import { api } from "../lib/api";
 import { connectionId } from "../lib/connection";
 import { selectedRange as range } from "../lib/range";
@@ -28,6 +30,7 @@ const minMsFilter = useRouteQuery<string>("minMs", "");
 const fromFilter = useRouteQuery<string>("from", "");
 const toFilter = useRouteQuery<string>("to", "");
 const viewMode = ref<"list" | "grouped">("list");
+const view = useViewMode("explorer");
 const liveTail = ref(false);
 
 const sortKey = ref<"time" | "code" | "latency">("time");
@@ -452,6 +455,7 @@ const histogramAxis = computed(() => {
 
       <div class="ml-auto flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
         <span class="tabular-nums">{{ stats.count }} résultat(s) · {{ stats.err5 }} 5xx · moy. {{ stats.avgMs }} ms</span>
+        <ViewToggle v-if="viewMode === 'list'" v-model="view" />
         <button
           type="button"
           class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -617,8 +621,8 @@ const histogramAxis = computed(() => {
       </div>
     </div>
 
-    <!-- Mode Liste -->
-    <div v-else class="card-surface overflow-x-auto">
+    <!-- Mode Liste : tableau -->
+    <div v-else-if="view === 'table'" class="card-surface overflow-x-auto">
       <table class="w-full text-xs">
         <caption class="sr-only">Requêtes récentes de la passerelle APIM</caption>
         <thead class="border-b border-slate-200 bg-slate-50/80 text-left text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
@@ -711,6 +715,50 @@ const histogramAxis = computed(() => {
         </tbody>
       </table>
     </div>
+
+    <!-- Mode Liste : vignettes -->
+    <ul v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="Requêtes récentes de la passerelle APIM">
+      <li
+        v-for="r in rows"
+        :key="`${r.correlationId}-${r.time}`"
+        class="card-surface flex cursor-pointer flex-col gap-2 p-4 transition-colors hover:bg-sky-50/60 dark:hover:bg-sky-950/30"
+        :class="highlightedIds.has(r.correlationId) ? 'bg-emerald-50/80 dark:bg-emerald-950/30' : ''"
+        @click="openTrace(r)"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-xs">
+          <span class="flex items-center gap-1">
+            <span class="rounded px-1.5 py-0.5 font-semibold" :class="codeBadge(r.responseCode)">{{ r.responseCode }}</span>
+            <span v-if="r.backendResponseCode !== null" class="text-slate-400">→ {{ r.backendResponseCode }}</span>
+          </span>
+          <span class="tabular-nums text-slate-500 dark:text-slate-400">{{ hhmmss(r.time) }}</span>
+        </div>
+        <div class="min-w-0">
+          <RouterLink :to="{ name: 'api', params: { apiId: r.apiId } }" class="break-all font-mono text-xs font-semibold text-sky-700 hover:underline dark:text-sky-400" @click.stop>{{ r.apiId }}</RouterLink>
+          <button type="button" class="mt-0.5 block break-all text-left font-mono text-xs text-slate-800 hover:text-sky-700 hover:underline dark:text-slate-200 dark:hover:text-sky-400" @click.stop="filterByOperation(r.operation)">
+            {{ r.operation }}
+          </button>
+        </div>
+        <div class="flex items-center gap-2 text-xs">
+          <span class="font-semibold tabular-nums">{{ r.totalTimeMs }} ms</span>
+          <div class="flex h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" :title="`APIM ${r.gatewayTimeMs} ms · Backend ${r.backendTimeMs} ms`">
+            <div class="bg-indigo-500" :style="{ width: `${r.totalTimeMs ? (r.gatewayTimeMs / r.totalTimeMs) * 100 : 0}%` }" />
+            <div class="bg-sky-500" :style="{ width: `${r.totalTimeMs ? (r.backendTimeMs / r.totalTimeMs) * 100 : 0}%` }" />
+          </div>
+        </div>
+        <p v-if="r.errorReason || r.errorMessage" class="text-xs text-slate-600 dark:text-slate-300">
+          <span v-if="r.errorReason" class="mr-1 font-medium text-red-700 dark:text-red-400">{{ r.errorReason }}</span>
+          <span v-if="r.errorMessage" class="text-slate-500 dark:text-slate-400">{{ r.errorMessage }}</span>
+        </p>
+        <div class="mt-auto flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+          <button v-if="r.callerIp" type="button" class="hover:text-sky-700 hover:underline dark:hover:text-sky-400" title="Filtrer sur cette IP" @click.stop="filterByIp(r.callerIp)">{{ r.callerIp }}</button>
+          <span v-else>—</span>
+          <span class="text-sky-700 underline decoration-sky-400/50 dark:text-sky-400">{{ r.correlationId.slice(0, 10) }}…</span>
+        </div>
+      </li>
+      <li v-if="!rows.length" class="card-surface col-span-full p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+        Aucune requête ne correspond à ces critères sur la plage sélectionnée.
+      </li>
+    </ul>
 
     <TraceDrawer :correlation-id="traceId || null" @close="traceId = ''" />
   </template>
