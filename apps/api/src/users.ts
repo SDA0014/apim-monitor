@@ -233,7 +233,9 @@ export class UserRepo {
       return this.get(existing.id)!;
     }
 
-    const role: UserRole = opts.isEntraAdmin || this.countActiveAdmins() === 0 ? "admin" : "viewer";
+    // Nouveau compte SSO : toujours Lecteur (le rôle se règle ensuite dans l'application),
+    // sauf membre du groupe admin Entra / rôle d'application « admin ».
+    const role: UserRole = opts.isEntraAdmin ? "admin" : "viewer";
     const id = randomUUID();
     this.db
       .prepare(

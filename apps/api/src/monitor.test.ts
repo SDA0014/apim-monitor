@@ -1083,11 +1083,16 @@ describe("Maintenance, Multi-canaux & SSO Entra ID", () => {
     const db = openDb(":memory:");
     const users = new UserRepo(db);
 
-    // Bootstrap premier utilisateur SSO -> admin automatique.
+    // Premier utilisateur SSO, base vide : Lecteur (pas d'administrateur automatique).
+    const zero = users.upsertMicrosoftUser({ externalId: "oid-0", email: "zoe@exemple.fr", displayName: "Zoé" });
+    assert.equal(zero.role, "viewer");
+
+    // Membre du groupe admin Entra -> administrateur.
     const first = users.upsertMicrosoftUser({
       externalId: "oid-1",
       email: "Alice@Exemple.FR",
       displayName: "Alice Admin",
+      isEntraAdmin: true,
     });
     assert.equal(first.email, "alice@exemple.fr");
     assert.equal(first.role, "admin");
