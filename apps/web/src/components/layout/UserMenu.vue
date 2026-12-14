@@ -1,11 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { RouterLink, useRoute, useRouter } from "vue-router";
+import { RouterLink, useRoute } from "vue-router";
 import { PERMISSION_LABELS, ROLE_META, useAuth } from "../../lib/auth";
 import Icon from "./Icon.vue";
 
 const route = useRoute();
-const router = useRouter();
 const { meQ, user, authenticated, loginDemo, logout } = useAuth();
 
 const open = ref(false);
@@ -35,10 +34,7 @@ async function switchDemo(email: string) {
 
 async function handleLogout() {
   open.value = false;
-  await logout();
-  if (meQ.data.value?.authRequired) {
-    await router.push("/login");
-  }
+  await logout(); // redirige elle-même vers /login
 }
 </script>
 

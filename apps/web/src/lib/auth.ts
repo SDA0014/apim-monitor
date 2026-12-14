@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed } from "vue";
-import type { Permission, UserRole } from "../types";
+import { useRouter } from "vue-router";
+import type { AuthMe, Permission, UserRole } from "../types";
 import { auth } from "./api";
 
 export const ROLE_META: Record<UserRole, { label: string; badge: string; description: string }> = {
@@ -31,6 +32,7 @@ export const PERMISSION_LABELS: Record<Permission, string> = {
 
 export function useAuth() {
   const qc = useQueryClient();
+  const router = useRouter();
   const meQ = useQuery({ queryKey: ["auth-me"], queryFn: auth.me, staleTime: 30_000 });
 
   const user = computed(() => meQ.data.value?.user ?? null);
@@ -52,9 +54,23 @@ export function useAuth() {
     await qc.invalidateQueries();
   }
 
+  // Déconnexion immédiate : on n'attend PAS le rechargement des données à l'écran (sans session,
+  // chaque requête échoue puis est retentée 3 fois : la redirection prenait ~12 s).
   async function logout() {
-    await auth.logout();
-    await qc.invalidateQueries();
+    const authRequired = meQ.data.value?.authRequired ?? true;
+    try {
+      await auth.logout();
+    } catch {
+      // Même si l'appel échoue (réseau), on termine la session côté navigateur.
+    }
+    // 1. L'interface considère tout de suite l'utilisateur comme déconnecté.
+    qc.setQueryData<AuthMe>(["auth-me"], (old) => (old ? { ...old, authenticated: false, user: null } : old));
+    // 2. On quitte la page protégée avant de vider le cache (sinon elle relancerait ses requêtes).
+    if (authRequired) await router.replace({ path: "/login" });
+    // 3. On arrête les requêtes en cours et on efface les données de l'utilisateur précédent.
+    await qc.cancelQueries();
+    qc.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth-me" });
+    void qc.invalidateQueries({ queryKey: ["auth-me"] });
   }
 
   return {
