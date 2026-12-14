@@ -69,5 +69,8 @@ export const isMicrosoftSsoConfigured = Boolean(
   config.ENTRA_TENANT_ID && config.ENTRA_CLIENT_ID && config.ENTRA_CLIENT_SECRET,
 );
 export const isDemoLoginEnabled = config.AUTH_DEMO_LOGIN ?? !isProduction;
+// Vrai quand la connexion démo n'est active que par défaut (NODE_ENV non production, AUTH_DEMO_LOGIN non défini) :
+// elle est alors limitée aux requêtes locales, pour qu'un lancement sans NODE_ENV n'expose pas un accès admin sans mot de passe.
+export const isDemoLoginImplicit = config.AUTH_DEMO_LOGIN === undefined && !isProduction;
 export const microsoftRedirectUri =
   config.ENTRA_REDIRECT_URI ?? `${(config.PUBLIC_URL ?? config.WEB_ORIGIN).replace(/\/$/, "")}/api/auth/microsoft/callback`;

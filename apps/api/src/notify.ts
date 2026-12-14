@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { isPrivateIp, pinnedFetch } from "./netGuard.js";
 import type {
   ChannelDeliveryTarget,
   ChannelDto,
@@ -89,53 +90,6 @@ export function assertValidFreshserviceDomain(raw: string): string {
   return clean;
 }
 
-function isPrivateIpv4Octets(a: number, b: number): boolean {
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 192 && b === 0) return true; // 192.0.0.0/24
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-  if (a >= 224) return true; // Multicast + réservé + broadcast
-  return false;
-}
-
-/** Vérifie si une adresse IP (IPv4, IPv6 ou IPv6-mappée IPv4) est privée, locale ou réservée. */
-export function isPrivateIp(rawIp: string): boolean {
-  const h = rawIp.replace(/^\[|\]$/g, "").split("%")[0]!.toLowerCase();
-  const v = isIP(h);
-  if (v === 4) {
-    const [a, b] = h.split(".").map(Number) as [number, number];
-    return isPrivateIpv4Octets(a, b);
-  }
-  if (v === 6) {
-    if (h === "::1" || h === "::") return true;
-    if (h.startsWith("::ffff:")) {
-      const tail = h.slice(7);
-      if (isIP(tail) === 4) {
-        const [a, b] = tail.split(".").map(Number) as [number, number];
-        return isPrivateIpv4Octets(a, b);
-      }
-      const hexParts = tail.split(":");
-      if (hexParts.length === 2) {
-        const hi = Number.parseInt(hexParts[0]!, 16);
-        const lo = Number.parseInt(hexParts[1]!, 16);
-        if (Number.isFinite(hi) && Number.isFinite(lo)) {
-          return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff);
-        }
-      }
-      return true;
-    }
-    const firstWord = Number.parseInt(h.split(":")[0] || "0", 16);
-    if ((firstWord & 0xfe00) === 0xfc00) return true;
-    if ((firstWord & 0xffc0) === 0xfe80) return true;
-    if ((firstWord & 0xff00) === 0xff00) return true;
-    if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true;
-  }
-  return false;
-}
-
 function isPrivateHost(host: string): boolean {
   const h = host.replace(/^\[|\]$/g, "").toLowerCase();
   if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
@@ -143,6 +97,8 @@ function isPrivateHost(host: string): boolean {
 }
 
 /** Résout le nom d'hôte en DNS et vérifie qu'aucune IP retournée n'est privée ou interne. */
+export { isPrivateIp };
+
 export async function assertResolvedHostPublic(
   hostname: string,
   lookupImpl: (host: string, options: { all: true }) => Promise<{ address: string }[]> = lookup as never,
@@ -991,7 +947,7 @@ export type SendWebhookOptions = {
   method?: "POST" | "PUT";
 };
 
-export async function sendTeams(url: string, body: unknown, allowedHosts: string[], fetchImpl: FetchLike = fetch) {
+export async function sendTeams(url: string, body: unknown, allowedHosts: string[], fetchImpl: FetchLike = pinnedFetch) {
   return sendWebhook("teams", url, body, allowedHosts, fetchImpl);
 }
 
@@ -1000,13 +956,13 @@ export async function sendWebhook(
   url: string,
   body: unknown,
   allowedHosts: string[],
-  fetchImpl: FetchLike = fetch,
+  fetchImpl: FetchLike = pinnedFetch,
   lookupImpl?: (host: string, options: { all: true }) => Promise<{ address: string }[]>,
   opts: SendWebhookOptions = {},
 ) {
   const effectiveKind = kind === "freshservice" ? "webhook" : kind;
   const target = assertAllowedChannelUrl(url, effectiveKind, allowedHosts);
-  if (effectiveKind === "webhook" && (lookupImpl || fetchImpl === fetch)) {
+  if (effectiveKind === "webhook" && (lookupImpl || fetchImpl === pinnedFetch)) {
     await assertResolvedHostPublic(target.hostname, lookupImpl);
   }
   const rawBody = JSON.stringify(body);

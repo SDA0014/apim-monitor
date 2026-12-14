@@ -8,13 +8,14 @@ import { SESSION_COOKIE } from "./auth.js";
 import { ChangeSeenRepo } from "./changeStore.js";
 import { ChannelRepo } from "./channels.js";
 import { ConnectionRepo } from "./connections.js";
-import { config, isDemoLoginEnabled, isMicrosoftSsoConfigured, isProduction, microsoftRedirectUri, trustProxy } from "./config.js";
+import { config, isDemoLoginEnabled, isDemoLoginImplicit, isMicrosoftSsoConfigured, isProduction, microsoftRedirectUri, trustProxy } from "./config.js";
 import { loadSecretKey } from "./crypto.js";
 import { ConfigTransfer } from "./configTransfer.js";
 import { openDb } from "./db.js";
 import { HttpError } from "./errors.js";
 import { FunctionAppRepo } from "./functionApps.js";
 import { IncidentRepo } from "./incidents.js";
+import { redactUrl } from "./logRedact.js";
 import { MaintenanceRepo } from "./maintenances.js";
 import { Monitor } from "./monitor.js";
 import { TeamsNotifier } from "./notify.js";
@@ -64,7 +65,16 @@ const HTML_CSP =
 export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } = {}) {
   const dataDir = opts.dataDir ?? config.DATA_DIR;
   const enableDemo = opts.enableDemo ?? config.ENABLE_DEMO;
-  const app = Fastify({ logger: true, trustProxy, bodyLimit: 512 * 1024 });
+  const app = Fastify({
+    logger: {
+      serializers: {
+        // Même contenu que le sérialiseur par défaut, avec l'URL épurée (jetons de partage, code OAuth).
+        req: (req) => ({ method: req.method, url: redactUrl(req.url), host: req.host, remoteAddress: req.ip, remotePort: req.socket?.remotePort }),
+      },
+    },
+    trustProxy,
+    bodyLimit: 512 * 1024,
+  });
   await app.register(cors, { origin: config.WEB_ORIGIN, credentials: true, methods: ["GET", "POST", "PUT", "DELETE"] });
 
   // Protection CSRF en profondeur pour les requêtes mutantes authentifiées par cookie.
@@ -91,6 +101,10 @@ export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } 
     reply.header("Cross-Origin-Opener-Policy", "same-origin");
     if (isProduction) {
       reply.header("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    // Les réponses de l'API contiennent des données d'exploitation : jamais de mise en cache partagée.
+    if (_req.url.startsWith("/api/") && !reply.hasHeader("Cache-Control")) {
+      reply.header("Cache-Control", "no-store");
     }
     if (!reply.hasHeader("Content-Security-Policy")) {
       const ct = String(reply.getHeader("content-type") ?? "").toLowerCase();
@@ -143,7 +157,12 @@ export async function buildApp(opts: { dataDir?: string; enableDemo?: boolean } 
     authRequired: config.AUTH_REQUIRED,
     demoLoginEnabled: isDemoLoginEnabled,
   });
-  if (ssoSettings.getRuntime().demoLoginEnabled) users.ensureDemoUsers();
+  if (ssoSettings.getRuntime().demoLoginEnabled) {
+    users.ensureDemoUsers();
+    if (isDemoLoginImplicit && ssoSettings.getRuntime().source !== "db") {
+      app.log.warn("Connexion démo active par défaut (NODE_ENV non production) : limitée aux requêtes locales. Définir NODE_ENV=production ou AUTH_DEMO_LOGIN=false.");
+    }
+  }
   const teams = new TeamsNotifier(
     channels,
     { publicUrl: (config.PUBLIC_URL ?? config.WEB_ORIGIN).replace(/\/$/, ""), allowedHosts: config.WEBHOOK_ALLOWED_HOSTS },

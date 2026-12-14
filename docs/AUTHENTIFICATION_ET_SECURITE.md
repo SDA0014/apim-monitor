@@ -18,7 +18,7 @@
 |---|---|---|
 | **SSO Microsoft Entra ID** | Connexion normale des utilisateurs (OpenID Connect, *Authorization Code* + PKCE). | *Administration → Utilisateurs → SSO*, ou variables `ENTRA_TENANT_ID`, `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`. |
 | **Azure Easy Auth** (en-têtes d'identité) | L'application est derrière l'authentification intégrée d'App Service / Container Apps, qui transmet l'identité dans `x-ms-client-principal`. | `TRUST_PROXY_AUTH=true` — **uniquement** si le proxy garantit que ces en-têtes ne peuvent pas venir du client. |
-| **Comptes démo** | Tests et démonstrations (Administrateur, Opérateur, Lecteur fictifs). | Actifs par défaut en développement ; `AUTH_DEMO_LOGIN=false` en production. Désactivables dans l'écran SSO une fois le SSO configuré. |
+| **Comptes démo** | Tests et démonstrations (Administrateur, Opérateur, Lecteur fictifs). | Actifs par défaut en développement, **uniquement depuis la machine locale** tant que `AUTH_DEMO_LOGIN` n'est pas défini explicitement ; `AUTH_DEMO_LOGIN=false` en production. Désactivables dans l'écran SSO une fois le SSO configuré. |
 | **Jeton d'administration** | Accès de secours à l'administration, et scripts (`Authorization: Bearer <ADMIN_TOKEN>`). | Variable `ADMIN_TOKEN` (16 caractères minimum). |
 
 `AUTH_REQUIRED=true` (défaut) : toute personne non connectée est redirigée vers la page de connexion. Seules restent publiques la santé du serveur (`/api/health`) et les [pages de statut publiques](./GUIDE_UTILISATEUR.md#11-page-de-statut-publique).
@@ -44,8 +44,8 @@
 | Situation | Comportement |
 |---|---|
 | Première connexion Microsoft | Compte créé automatiquement en **Lecteur** (même pour le tout premier compte). |
-| Membre du groupe / rôle admin Entra | **Administrateur** à chaque connexion. |
-| Compte créé à l'avance par un administrateur | Reconnu par son e-mail à la première connexion ; garde le rôle prévu. |
+| Membre du groupe / rôle admin Entra | **Administrateur** à chaque connexion. À la première connexion suivant sa sortie du groupe, le droit accordé par Entra est retiré (retour en **Lecteur**). Un administrateur désigné à la main n'est jamais rétrogradé automatiquement. |
+| Compte créé à l'avance par un administrateur | Reconnu par son e-mail à la première connexion ; garde le rôle prévu. Une fois lié à une identité Microsoft, il ne peut plus être repris par une autre identité portant la même adresse e-mail. Un compte de démonstration ne se lie jamais à une identité Microsoft. |
 | Changement de rôle dans l'application | Conservé aux connexions suivantes (sauf groupe admin Entra). |
 | Compte désactivé | Sessions coupées, connexion refusée (« Ce compte utilisateur est désactivé »). |
 | Dernier administrateur actif | Ne peut être ni rétrogradé, ni désactivé, ni supprimé. |
@@ -68,9 +68,10 @@
 | **Chiffrement des secrets** | Secrets des connexions, URL des webhooks, mots de passe SMTP, clés API, secrets HMAC, en-têtes des sondes, secret client SSO : chiffrés en **AES-256-GCM** avec `APP_SECRET_KEY`. Jamais renvoyés à l'interface. |
 | **CSRF** | Les requêtes de modification authentifiées par cookie sont refusées si elles viennent d'un autre site (`Sec-Fetch-Site: cross-site` ou `Origin` non autorisée). |
 | **En-têtes HTTP** | `Content-Security-Policy` stricte, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Strict-Transport-Security` en production. |
-| **Anti-SSRF** | Webhooks limités à des domaines autorisés (Microsoft, Slack, Discord, PagerDuty, Freshservice) ; webhooks génériques et sondes : HTTPS public uniquement, adresses privées / locales refusées (y compris après résolution DNS), redirections non suivies. |
+| **Anti-SSRF** | Webhooks limités à des domaines autorisés (Microsoft, Slack, Discord, PagerDuty, Freshservice) ; webhooks génériques et sondes : HTTPS public uniquement, adresses privées / locales refusées (y compris IPv6 embarquant une IPv4 : NAT64, 6to4, Teredo), redirections non suivies. La résolution DNS qui ouvre la connexion est celle qui est contrôlée : pas de « DNS rebinding ». |
 | **Limitation de débit** (par minute) | Connexion SSO 20, retour SSO 30, connexion démo 20, administration 120, tests (canaux, connexions, règles…) 15, requêtes lourdes de métriques 30. |
 | **Proxy** | En production, seul le premier saut est cru pour `X-Forwarded-For` (empêche l'usurpation d'IP). |
+| **Journaux** | Le jeton d'un lien de statut public et le code OAuth sont masqués dans les journaux d'accès. Les réponses de l'API portent `Cache-Control: no-store`. |
 | **Audit** | Connexions (réussies et refusées) et toutes les actions d'administration, avec IP et résultat. |
 | **Interface** | Une erreur d'affichage ne laisse plus une page blanche ; le détail technique peut être copié pour être signalé. |
 

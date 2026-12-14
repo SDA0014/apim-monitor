@@ -147,7 +147,7 @@ const reportRows = (r: ConfigImportReport) =>
         <div class="font-semibold text-slate-900 dark:text-white">Exporter</div>
         Seuils, règles, canaux, Function Apps, sondes, maintenances à venir et utilisateurs, dans un fichier JSON.
         <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          Exclus : URL des webhooks, mots de passe, clés API, en-têtes d'authentification, en-têtes des sondes, comptes démo.
+          Exclus : URL des webhooks, mots de passe, clés API, en-têtes d'authentification, en-têtes et paramètres d'URL des sondes, comptes démo.
         </div>
       </div>
       <button

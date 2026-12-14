@@ -189,6 +189,9 @@ export class UserRepo {
       )
       .run(nextDisplay, nextRole, JSON.stringify(nextAllowed), nextActive ? 1 : 0, now, id);
 
+    if (patch.role !== undefined) {
+      this.db.prepare("UPDATE users SET admin_from_sso = 0 WHERE id = ?").run(id);
+    }
     if (!nextActive) {
       this.revokeAllSessions(id);
     }
@@ -215,21 +218,48 @@ export class UserRepo {
     const email = normEmail(opts.email);
     const now = new Date().toISOString();
     const provider = opts.provider ?? "microsoft";
-    const existing = (opts.externalId ? this.getByExternalId(opts.externalId) : null) ?? this.getByEmail(email);
+    const byExternalId = opts.externalId ? this.getByExternalId(opts.externalId) : null;
+    const byEmail = byExternalId ? null : this.getByEmail(email);
+
+    // L'e-mail d'un jeton n'est pas une preuve d'identité : on ne rattache par e-mail qu'un compte pré-enregistré
+    // jamais lié à une identité Microsoft. Un compte déjà lié, ou le compte de démonstration, ne se récupère pas.
+    if (byEmail) {
+      if (byEmail.provider === "demo") {
+        throw new HttpError(403, "Ce compte est réservé à la démonstration");
+      }
+      if (byEmail.externalId && byEmail.externalId !== (opts.externalId ?? null)) {
+        throw new HttpError(403, "Cette adresse e-mail est déjà associée à une autre identité Microsoft");
+      }
+    }
+    const existing = byExternalId ?? byEmail;
 
     if (existing) {
       if (!existing.active) {
         throw new HttpError(403, "Compte utilisateur désactivé");
       }
-      const nextRole: UserRole = opts.isEntraAdmin ? "admin" : existing.role;
+      const adminFromSso =
+        (this.db.prepare("SELECT admin_from_sso AS f FROM users WHERE id = ?").get(existing.id) as unknown as { f: number }).f === 1;
+      let nextRole: UserRole = existing.role;
+      let nextFromSso = adminFromSso;
+      if (opts.isEntraAdmin) {
+        // Un administrateur désigné à la main garde son origine « manuelle » ; sinon le rôle suit le groupe Entra.
+        if (existing.role !== "admin") {
+          nextRole = "admin";
+          nextFromSso = true;
+        }
+      } else if (adminFromSso && existing.role === "admin") {
+        // Sorti du groupe / rôle d'application admin : le droit accordé par le SSO est retiré.
+        nextRole = "viewer";
+        nextFromSso = false;
+      }
       const nextExtId = existing.externalId ?? opts.externalId ?? null;
       const nextName = opts.displayName.trim() || existing.displayName;
       this.db
         .prepare(
-          `UPDATE users SET display_name = ?, external_id = ?, role = ?, last_login_at = ?, updated_at = ?
+          `UPDATE users SET display_name = ?, external_id = ?, role = ?, admin_from_sso = ?, last_login_at = ?, updated_at = ?
            WHERE id = ?`,
         )
-        .run(nextName, nextExtId, nextRole, now, now, existing.id);
+        .run(nextName, nextExtId, nextRole, nextFromSso ? 1 : 0, now, now, existing.id);
       return this.get(existing.id)!;
     }
 
@@ -239,10 +269,10 @@ export class UserRepo {
     const id = randomUUID();
     this.db
       .prepare(
-        `INSERT INTO users (id, email, display_name, provider, external_id, role, allowed_connections, active, last_login_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, '[]', 1, ?, ?, ?)`,
+        `INSERT INTO users (id, email, display_name, provider, external_id, role, admin_from_sso, allowed_connections, active, last_login_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 1, ?, ?, ?)`,
       )
-      .run(id, email, opts.displayName.trim() || email, provider, opts.externalId ?? null, role, now, now, now);
+      .run(id, email, opts.displayName.trim() || email, provider, opts.externalId ?? null, role, opts.isEntraAdmin ? 1 : 0, now, now, now);
     return this.get(id)!;
   }
 

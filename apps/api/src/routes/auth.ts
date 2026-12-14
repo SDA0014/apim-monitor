@@ -3,7 +3,8 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import type { AuditRepo } from "../audit.js";
 import { resolveRequestPrincipal, SESSION_COOKIE } from "../auth.js";
-import { isProduction } from "../config.js";
+import { isDemoLoginImplicit, isProduction } from "../config.js";
+import { isLoopbackIp } from "../netGuard.js";
 import { HttpError } from "../errors.js";
 import {
   buildMicrosoftAuthUrl,
@@ -69,8 +70,17 @@ export async function authRoutes(
     }
   }
 
+  // Connexion démo : sans mot de passe, donc jamais accessible à distance quand elle n'est active que par défaut.
+  function demoAllowed(req: { ip?: string }): boolean {
+    const sso = ssoSettings.getRuntime();
+    if (!sso.demoLoginEnabled) return false;
+    if (sso.source === "db" || !isDemoLoginImplicit) return true;
+    return isLoopbackIp(req.ip);
+  }
+
   app.get("/api/auth/me", async (req) => {
     const sso = ssoSettings.getRuntime();
+    const demoOn = demoAllowed(req);
     let principal = null;
     try {
       principal = resolveRequestPrincipal(req, users, sso.adminGroup ?? undefined);
@@ -78,7 +88,7 @@ export async function authRoutes(
       principal = null;
     }
 
-    const demoUsers = sso.demoLoginEnabled
+    const demoUsers = demoOn
       ? users
           .list()
           .filter((u) => u.active && u.provider === "demo")
@@ -91,7 +101,7 @@ export async function authRoutes(
       authMode: principal?.authMode ?? null,
       authRequired: sso.authRequired,
       microsoftConfigured: sso.configured,
-      demoLoginEnabled: sso.demoLoginEnabled,
+      demoLoginEnabled: demoOn,
       redirectUri: sso.redirectUri,
       ...(demoUsers ? { demoUsers } : {}),
     };
@@ -235,7 +245,7 @@ export async function authRoutes(
   });
 
   app.post("/api/auth/demo-login", { preHandler: demoRateLimit }, async (req, reply) => {
-    if (!ssoSettings.getRuntime().demoLoginEnabled) {
+    if (!demoAllowed(req)) {
       throw new HttpError(404, "Connexion démo désactivée");
     }
     const { email } = z.object({ email: z.string().email() }).parse(req.body);

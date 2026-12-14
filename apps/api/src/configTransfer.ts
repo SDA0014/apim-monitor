@@ -78,6 +78,20 @@ const firstIssue = (e: unknown) => {
   return e instanceof Error ? e.message : String(e);
 };
 
+/** Retire identifiants, paramètres de requête et ancre d'une URL : ils peuvent contenir un jeton. */
+export function stripUrlSecrets(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return raw.split(/[?#]/)[0] ?? raw;
+  }
+}
+
 export class ConfigTransfer {
   constructor(
     private db: DatabaseSync,
@@ -132,7 +146,7 @@ export class ConfigTransfer {
               connectionId: c.id,
               apiId: p.apiId,
               name: p.name,
-              url: p.url,
+              url: stripUrlSecrets(p.url),
               method: p.method,
               expectedStatus: p.expectedStatus,
               maxLatencyMs: p.maxLatencyMs,

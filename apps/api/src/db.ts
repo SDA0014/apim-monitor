@@ -551,6 +551,10 @@ export function openDb(
   if (!incCols.has("acknowledged_by")) db.exec("ALTER TABLE incidents ADD COLUMN acknowledged_by TEXT");
   if (!incCols.has("resolved_by")) db.exec("ALTER TABLE incidents ADD COLUMN resolved_by TEXT");
 
+  // Migration: origine SSO du rôle administrateur (permet de le retirer quand le compte quitte le groupe Entra).
+  const userCols = new Set((db.prepare("PRAGMA table_info(users)").all() as unknown as { name: string }[]).map((c) => c.name));
+  if (!userCols.has("admin_from_sso")) db.exec("ALTER TABLE users ADD COLUMN admin_from_sso INTEGER NOT NULL DEFAULT 0");
+
   if (opts.enableDemo) {
     const now = new Date().toISOString();
     db.prepare(

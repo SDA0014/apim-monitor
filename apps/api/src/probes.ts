@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { decrypt, encrypt } from "./crypto.js";
 import { HttpError } from "./errors.js";
+import { pinnedFetch } from "./netGuard.js";
 import { assertAllowedChannelUrl, assertResolvedHostPublic } from "./notify.js";
 
 export type ProbeMethod = "GET" | "HEAD" | "POST";
@@ -319,12 +320,12 @@ export async function runSyntheticProbe(
     lookupImpl?: (host: string, options: { all: true }) => Promise<{ address: string }[]>;
   },
 ): Promise<{ checkedAt: string; ok: boolean; statusCode: number | null; latencyMs: number; error: string | null }> {
-  const fetchImpl = opts?.fetchImpl ?? fetch;
+  const fetchImpl = opts?.fetchImpl ?? pinnedFetch;
   const checkedAt = new Date().toISOString();
   let target: URL;
   try {
     target = assertAllowedChannelUrl(probe.url, "webhook", []);
-    if (opts?.lookupImpl || fetchImpl === fetch) {
+    if (opts?.lookupImpl || fetchImpl === pinnedFetch) {
       await assertResolvedHostPublic(target.hostname, opts?.lookupImpl);
     }
   } catch (e) {

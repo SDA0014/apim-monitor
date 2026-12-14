@@ -29,7 +29,7 @@ Source de vérité : [`apps/api/src/config.ts`](../apps/api/src/config.ts).
 | Variable | Défaut | Description |
 |---|---|---|
 | `AUTH_REQUIRED` | `true` | Exiger une connexion sur toute l'application. |
-| `AUTH_DEMO_LOGIN` | `true` en dev, `false` en prod | Connexion en un clic avec les comptes démo. |
+| `AUTH_DEMO_LOGIN` | `true` en dev, `false` en prod | Connexion en un clic avec les comptes démo. Non défini en développement : limitée aux requêtes locales. |
 | `ADMIN_TOKEN` | — | Jeton d'accès de secours à l'administration (16 caractères minimum, `openssl rand -hex 24`). |
 | `ENTRA_TENANT_ID` | — | Tenant Entra ID (GUID). Valeur initiale : l'écran SSO de l'administration la remplace une fois enregistré. |
 | `ENTRA_CLIENT_ID` | — | Client ID de l'inscription d'application. |
