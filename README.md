@@ -1,86 +1,71 @@
 # APIM Monitor
 
-Supervision d'APIs (Azure Functions derrière Azure API Management).
+Supervision des API exposées par **Azure API Management** (et des **Azure Functions** qui les servent), à partir des journaux **Log Analytics** et **Application Insights**.
+
+L'application répond à trois questions, en continu, sans ouvrir le portail Azure :
+
+1. **Est-ce que mes API vont bien en ce moment ?** Santé, disponibilité, erreurs et latence par API et par route.
+2. **Qui doit être prévenu, et comment ?** Incidents détectés automatiquement, notifiés sur Teams, Slack, Discord, e-mail, PagerDuty, Freshservice ou webhook.
+3. **Qu'est-ce qui a changé ?** Déploiements, configuration, échanges de slot et modifications APIM, rapprochés des incidents.
 
 ```
-apps/web  Vue 3 + Vite + TS + Tailwind + ECharts + TanStack Query
-apps/api  Fastify + TS (BFF) -> Log Analytics (KQL) via @azure/identity
+apps/web  Vue 3 + Vite + TypeScript + Tailwind + ECharts + TanStack Query   (interface)
+apps/api  Fastify + TypeScript + SQLite (node:sqlite)                        (API, surveillance, notifications)
+          → Log Analytics (KQL) et Application Insights via @azure/identity
 ```
 
-## Démarrage
+## Fonctionnalités
+
+| Domaine | Ce que fait l'application |
+|---|---|
+| **Tableaux de bord** | Vue d'ensemble par connexion, vue multi-plateformes, page de statut métier et mode écran TV, topologie APIM → API → Function Apps → dépendances |
+| **Investigation** | Explorateur de requêtes et traces de bout en bout, détail par API (routes, consommateurs, backend, codes HTTP), comparateur avant / après un changement |
+| **Détection** | Santé calculée chaque minute (erreurs, latence, chute de trafic, silence, route isolée), seuils fixes ou **dynamiques**, règles d'alerte avancées, fenêtres de maintenance |
+| **Notifications** | 7 types de canaux, routage par connexion / API / gravité / plage horaire, **regroupement des alertes simultanées**, messages Teams et tickets Freshservice personnalisables, suspension d'un canal |
+| **Changements** | Journal d'activité Azure : déploiements, configuration, slots, redémarrages, modifications APIM |
+| **Accès** | SSO Microsoft Entra ID, rôles Lecteur / Opérateur / Administrateur, restriction par connexion, journal d'audit |
+| **Exploitation** | Export / import de la configuration (DEV → PROD, sauvegarde), données chiffrées, image Docker mono-conteneur |
+
+## Démarrage rapide (développement)
+
+Prérequis : **Node.js 22.13 ou plus récent** (24 recommandé, comme l'image Docker ; le module `node:sqlite` est utilisé) et npm.
 
 ```bash
 npm install
-npm run dev              # web: http://localhost:5173  api: http://localhost:3000
+npm run dev              # interface : http://localhost:5173   API : http://localhost:3000
 ```
 
-Au premier démarrage, l'application est vierge : rendez-vous dans **Administration → Connexions** pour ajouter votre premier workspace Azure Log Analytics.
+Au premier démarrage, l'application est vide :
 
-## Brancher une APIM (page Administration)
-Les APIM se gèrent depuis l'interface (**Administration** > *Ajouter une connexion*), pas dans `.env`:
-1. Activer les *diagnostic settings* d'APIM vers un workspace Log Analytics (table `ApiManagementGatewayLogs`, mode resource-specific).
-2. Donner le rôle **Log Analytics Reader** sur le workspace à l'identité utilisée (service principal, ou identité de la machine via `az login` / identité managée — voir [docs/IDENTITE_MANAGEE_AZURE.md](./docs/IDENTITE_MANAGEE_AZURE.md)).
-3. Renseigner le workspace ID (et tenant / client / secret pour un service principal). **Enregistrer et tester** affiche l'historique réellement disponible.
+1. Ouvrir **Administration → Connexions** et ajouter un workspace Log Analytics (voir [Brancher une APIM](./docs/ADMINISTRATION.md#1-connexions--brancher-une-apim)).
+2. Ajouter un **canal** (Teams par exemple) dans **Administration → Canaux** pour être prévenu des incidents.
+3. Ajuster les **seuils** dans **Administration → Seuils & SLO** si les valeurs par défaut ne conviennent pas.
 
-Les secrets sont chiffrés (AES-256-GCM) dans la base SQLite et ne sont jamais renvoyés à l'interface. Le sélecteur en haut à droite change de connexion.
+Pour essayer sans Azure, démarrer l'API avec `ENABLE_DEMO=true` : une connexion « Démo (données fictives) » est créée.
 
-## Surveillance et notifications Teams
-Le serveur vérifie la santé de chaque connexion toutes les minutes, même sans onglet ouvert, et enregistre les **incidents** (page *Incidents*).
-- **Anti-bruit** : un incident s'ouvre après 2 vérifications mauvaises consécutives et se clôt après 3 bonnes. Pas de notification répétée tant qu'il dure, sauf aggravation (dégradée → en panne).
-- **Supervision aveugle** : si la source (Azure) devient illisible (secret expiré, droits retirés), c'est signalé comme un incident à part.
-- **Canaux de notification (Teams, Slack, Discord, E-mail SMTP, PagerDuty, Freshservice, Webhook JSON)** : *Administration* > *Canaux* > *Ajouter un canal*. Routage par connexion, API, gravité, plage horaire (`Europe/Paris` / IANA) et type d'événement (incident, rétablissement, changement), avec intégration **Freshservice** (API Tickets v2 avec auto-résolution ou Webhook Workflow Automator), chiffrement AES-256-GCM des URL/secrets (SMTP, PagerDuty `routingKey`, Freshservice API Key, en-tête d'auth et signature **HMAC-SHA256** `X-APIM-Monitor-Signature`), protection anti-SSRF et historique des envois.
-- **Règles avancées & anti-bruit** : opérateurs (`≥`, `>`, `≤`, `<`), seuils en volume ou en `%` (taux HTTP, disponibilité, latence p95/p99, consommateurs 429/auth), fenêtres réactives `5m`/`15m` évaluées chaque minute, `confirmChecks` / `cooldownMinutes`, critères de santé activables individuellement par API, et injection de **Runbook** + message personnalisé dans les alertes.
-- **Filtrage par adresses IP autorisées** : dans *Administration* (ajout/édition de connexion ou onglet *Seuils & SLO*) et par API (*Alertes & seuils*), il est possible de restreindre toute la supervision (métriques, santé, alertes, consommateurs et explorateur) aux seules IP / plages CIDR autorisées (évite les faux positifs et le bruit d'appelants non autorisés).
-- Lancer **une seule instance** de l'API, sinon les notifications partent en double.
+```bash
+npm test         # tests de l'API (node:test) puis de l'interface (Vitest)
+npm run build    # build de production des deux applications
+```
 
-Tests de la logique d'incident et des envois : `npm test -w apps/api`.
+## Documentation
 
-## Changements (déploiements, configuration, slots, APIM)
-La page **Changements** liste, d'après le journal d'activité Azure (table `AzureActivity` du workspace) : déploiements, changements de configuration, échanges de slot, redémarrages/arrêts manuels de Function Apps, et modifications d'API / de configuration dans l'APIM.
-- **Repères sur les courbes** de chaque API, et **changements de l'heure précédente** joints à chaque incident et à chaque alerte Teams (un rapprochement de dates, pas une preuve de cause).
-- **Notification Teams d'information** : cocher « Prévenir aussi des changements » sur un canal. Au premier passage, l'existant est enregistré sans notification.
-- Les Function Apps ne sont pas encore reliées à une API précise : leurs changements comptent pour toutes les API de la connexion.
-- L'auteur d'un changement (e-mail) n'est jamais exposé, sauf `EVENTS_SHOW_ACTOR=true`.
-- Prérequis : le journal d'activité de l'abonnement doit être envoyé vers le workspace (diagnostic setting, catégorie *Administrative*). Sinon la page l'indique, sans erreur.
+| Document | Pour qui | Contenu |
+|---|---|---|
+| [Guide utilisateur](./docs/GUIDE_UTILISATEUR.md) | Tous les utilisateurs | Les écrans, la navigation, les plages de temps, le mode TV |
+| [Administration](./docs/ADMINISTRATION.md) | Administrateurs, opérateurs | Connexions, Function Apps, seuils, règles, maintenances, canaux, utilisateurs, audit, export / import |
+| [Alertes et notifications](./docs/ALERTES_ET_NOTIFICATIONS.md) | Administrateurs, exploitation | Comment un incident est détecté, notifié, regroupé et clos ; formats par canal |
+| [Authentification et sécurité](./docs/AUTHENTIFICATION_ET_SECURITE.md) | Administrateurs, sécurité | SSO Entra ID, rôles et permissions, comptes, protections en place |
+| [Configuration](./docs/CONFIGURATION.md) | Déploiement | Toutes les variables d'environnement |
+| [API REST](./docs/API_REST.md) | Intégrateurs | Les routes de l'API et les droits requis |
+| [Développement](./docs/DEVELOPPEMENT.md) | Développeurs | Architecture, organisation du code, tests, conventions |
+| [Docker](./docs/DOCKER.md) | Déploiement | Image mono-conteneur et stack docker-compose |
+| [Déploiement Azure](./docs/DEPLOY_AZURE.md) · [Guide Container Apps + Azure Files](./docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md) | Déploiement | Architectures et coûts, pas à pas PowerShell |
+| [Identité managée Azure](./docs/IDENTITE_MANAGEE_AZURE.md) | Déploiement | Lire Log Analytics sans secret |
 
-## Function Apps (télémétrie backend)
-Dans *Administration*, chaque connexion peut déclarer ses **Function Apps** : nom, **identifiant de ressource Application Insights** (portail : Application Insights > Propriétés > ID de ressource) et les **API qu'elles servent**.
-- La page d'une API affiche alors la télémétrie backend : requêtes, échecs, exceptions les plus fréquentes (type et méthode, jamais le message), fonctions en échec, instances.
-- Les déploiements / changements d'une Function App n'apparaissent que sur **les API qu'elle sert** (sans Function App configurée, ils concernent toutes les API).
-- Rôle requis pour le service principal sur chaque Application Insights : **Monitoring Reader**. Le bouton *Tester* indique ce qui manque.
-- Champ optionnel « Workspace du journal d'activité » si les déploiements arrivent dans un autre workspace que les logs APIM.
+## Points d'attention en production
 
-## Navigation
-Barre latérale (Supervision, Configuration) avec compteur d'incidents et pastille de santé, fil d'Ariane, statut global et heure de dernière actualisation dans la barre du haut. **Ctrl/⌘ + K** (ou `/`) ouvre la recherche rapide d'API et de pages. Utilisable au clavier et au lecteur d'écran (lien d'évitement, focus visible, menu mobile inerte quand il est fermé).
-
-## Docker
-
-Deux modes sont disponibles (voir le guide complet [docs/DOCKER.md](./docs/DOCKER.md) pour la liste des vérifications préalables, variables d'environnement et dépannage) :
-
-1. **Image mono-conteneur (recommandée, API + SPA Vue sur le port `3000`)** via [Dockerfile](./Dockerfile) :
-   ```bash
-   docker build -t apim-monitor:latest .
-   docker run -d --name apim-monitor -p 3000:3000 -v apim_data:/data \
-     -e NODE_ENV=production -e APP_SECRET_KEY="$(openssl rand -base64 32)" \
-     -e ADMIN_TOKEN="$(openssl rand -hex 24)" \
-     -e WEB_ORIGIN="http://localhost:3000" -e PUBLIC_URL="http://localhost:3000" \
-     apim-monitor:latest
-   ```
-2. **Stack 2 conteneurs (API + Nginx sur le port `8080`)** via [docker-compose.yml](./docker-compose.yml) :
-   ```bash
-   cp .env.example .env     # renseigner ADMIN_TOKEN (>=16 car.) et APP_SECRET_KEY (32 octets base64)
-   docker compose up --build   # http://localhost:8080
-   ```
-
-`APP_SECRET_KEY` (et `ADMIN_TOKEN` si vous n'utilisez pas uniquement Entra ID) sont obligatoires en production ; `WEB_ORIGIN` / `PUBLIC_URL` doivent correspondre à l'URL publique pour CORS et la protection CSRF. Conservez **1 seule instance** sur le volume `/data` et **sauvegardez `APP_SECRET_KEY` séparément** : sans elle, les secrets stockés en base SQLite sont illisibles.
-
-Déploiement Azure & identité : [docs/IDENTITE_MANAGEE_AZURE.md](./docs/IDENTITE_MANAGEE_AZURE.md) · [docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md](./docs/GUIDE_DEPLOIEMENT_ACA_AZURE_FILES.md) · [docs/DEPLOY_AZURE.md](./docs/DEPLOY_AZURE.md).
-
-## Prochaines étapes
-- Relier chaque API à sa Function App (via le backend APIM) pour des changements ciblés par API
-- Autres canaux de notification (e-mail, webhook générique)
-- Seuils de santé réglables par connexion / API
-- Import de l'historique dans la base locale (au-delà de la rétention Log Analytics)
-- Auth utilisateurs Entra ID (rôles admin / lecteur) à la place du jeton unique
-- Inventaire ARM (`@azure/arm-apimanagement`), métriques Functions (Application Insights)
-- Bicep (`infra/`) + CI GitHub Actions
+- **Une seule instance de l'API** : la surveillance tourne dans le processus de l'API ; deux instances enverraient chaque notification en double (et SQLite est un fichier local).
+- **`APP_SECRET_KEY` obligatoire et à sauvegarder à part** : elle chiffre les secrets en base ; sans elle, ils sont illisibles.
+- **`PUBLIC_URL`** : URL publique de l'application, utilisée dans les liens des notifications (sinon les boutons pointent vers `localhost`).
+- Détails : [Configuration](./docs/CONFIGURATION.md) et [Authentification et sécurité](./docs/AUTHENTIFICATION_ET_SECURITE.md).
